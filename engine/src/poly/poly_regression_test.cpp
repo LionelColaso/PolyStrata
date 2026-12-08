@@ -8,6 +8,7 @@
 //
 // Builds tiny synthetic GGUF v3 files in a temporary directory and deletes them on exit; no model downloads needed.
 // Exit 0: all checks passed; 77: no GPU device available.
+#include "basinkv.hpp"
 #include "engine.hpp"
 #include "runtime.hpp"
 #include "fattn.hpp"
@@ -564,6 +565,81 @@ void write_synthetic_qwen4_draft(const fs::path& model_path) {
     m.add_f32_tensor(mp + "nextn.enorm.weight", {kEmbd}, 1.0f);
     m.add_f32_tensor(mp + "nextn.hnorm.weight", {kHcDim}, 1.0f);
     add_gr(mp + "nextn.hc_head", false);
+    m.write(model_path);
+}
+
+void write_synthetic_qwen35_draft(const fs::path& model_path) {
+    constexpr uint32_t kTrunk = 2, kNextn = 1, kAll = kTrunk + kNextn;
+    constexpr uint32_t kEmbd = 128, kVocab = 256;
+    constexpr uint32_t kExp = 4, kUsed = 2, kFfExp = 64, kFfShexp = 64;
+    constexpr uint32_t kHead = 4, kKv = 2, kDim = 64, kRot = 64;
+    constexpr uint32_t kSDim = 32, kKHeads = 2, kVHeads = 4, kDInner = kVHeads * kSDim;
+    constexpr uint32_t kConvDim = 2 * kKHeads * kSDim + kDInner, kConv = 4;
+
+    GgufBuilder m;
+    m.add_str("general.architecture", "qwen35moe");
+    m.add_u32("qwen35moe.block_count", kAll);
+    m.add_u32("qwen35moe.nextn_predict_layers", kNextn);
+    m.add_u32("qwen35moe.embedding_length", kEmbd);
+    m.add_u32("qwen35moe.vocab_size", kVocab);
+    m.add_f32("qwen35moe.attention.layer_norm_rms_epsilon", 1e-6f);
+    m.add_u32("qwen35moe.expert_count", kExp);
+    m.add_u32("qwen35moe.expert_used_count", kUsed);
+    m.add_u32("qwen35moe.expert_feed_forward_length", kFfExp);
+    m.add_u32("qwen35moe.expert_shared_feed_forward_length", kFfShexp);
+    m.add_u32("qwen35moe.attention.head_count", kHead);
+    m.add_u32("qwen35moe.attention.head_count_kv", kKv);
+    m.add_u32("qwen35moe.attention.key_length", kDim);
+    m.add_u32("qwen35moe.attention.value_length", kDim);
+    m.add_u32("qwen35moe.rope.dimension_count", kRot);
+    m.add_u32_arr("qwen35moe.rope.dimension_sections", {16u, 16u, 16u, 0u});
+    m.add_f32("qwen35moe.rope.freq_base", 1000000.0f);
+    m.add_u32("qwen35moe.ssm.state_size", kSDim);
+    m.add_u32("qwen35moe.ssm.group_count", kKHeads);
+    m.add_u32("qwen35moe.ssm.time_step_rank", kVHeads);
+    m.add_u32("qwen35moe.ssm.inner_size", kDInner);
+    m.add_u32("qwen35moe.ssm.conv_kernel", kConv);
+
+    uint32_t seed = 700;
+    m.add_q8_0_tensor("token_embd.weight", {kEmbd, kVocab}, ++seed);
+    m.add_f32_tensor("output_norm.weight", {kEmbd}, 1.0f);
+    m.add_q8_0_tensor("output.weight", {kEmbd, kVocab}, ++seed);
+
+    for (uint32_t il = 0; il < kAll; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        m.add_f32_tensor(p + "attn_norm.weight", {kEmbd}, 1.0f);
+        m.add_f32_tensor(p + "post_attention_norm.weight", {kEmbd}, 1.0f);
+        if (il == 0) {
+            m.add_q8_0_tensor(p + "attn_qkv.weight", {kEmbd, kConvDim}, ++seed);
+            m.add_q8_0_tensor(p + "attn_gate.weight", {kEmbd, kDInner}, ++seed);
+            m.add_f32_tensor(p + "ssm_conv1d.weight", {kConv, kConvDim}, 0.1f);
+            m.add_f32_tensor(p + "ssm_dt.bias", {kVHeads}, 0.0f);
+            m.add_f32_tensor(p + "ssm_a", {kVHeads}, -0.5f);
+            m.add_q8_0_tensor(p + "ssm_alpha.weight", {kEmbd, kVHeads}, ++seed);
+            m.add_q8_0_tensor(p + "ssm_beta.weight", {kEmbd, kVHeads}, ++seed);
+            m.add_f32_tensor(p + "ssm_norm.weight", {kSDim}, 1.0f);
+            m.add_q8_0_tensor(p + "ssm_out.weight", {kDInner, kEmbd}, ++seed);
+        } else {
+            m.add_q8_0_tensor(p + "attn_q.weight", {kEmbd, 2u * kHead * kDim}, ++seed);
+            m.add_q8_0_tensor(p + "attn_k.weight", {kEmbd, kKv * kDim}, ++seed);
+            m.add_q8_0_tensor(p + "attn_v.weight", {kEmbd, kKv * kDim}, ++seed);
+            m.add_f32_tensor(p + "attn_q_norm.weight", {kDim}, 1.0f);
+            m.add_f32_tensor(p + "attn_k_norm.weight", {kDim}, 1.0f);
+            m.add_q8_0_tensor(p + "attn_output.weight", {kHead * kDim, kEmbd}, ++seed);
+        }
+        m.add_f32_tensor(p + "ffn_gate_inp.weight", {kEmbd, kExp}, 0.01f);
+        m.add_f32_tensor(p + "ffn_gate_inp_shexp.weight", {kEmbd}, 0.01f);
+        m.add_q8_0_tensor(p + "ffn_gate_shexp.weight", {kEmbd, kFfShexp}, ++seed);
+        m.add_q8_0_tensor(p + "ffn_up_shexp.weight", {kEmbd, kFfShexp}, ++seed);
+        m.add_q8_0_tensor(p + "ffn_down_shexp.weight", {kFfShexp, kEmbd}, ++seed);
+        m.add_q8_0_tensor(p + "ffn_gate_up_exps.weight", {kEmbd, 2u * kFfExp, kExp}, ++seed);
+        m.add_q8_0_tensor(p + "ffn_down_exps.weight", {kFfExp, kEmbd, kExp}, ++seed);
+    }
+    const std::string mp = "blk." + std::to_string(kTrunk) + ".";
+    m.add_q8_0_tensor(mp + "nextn.eh_proj.weight", {2u * kEmbd, kEmbd}, ++seed);
+    m.add_f32_tensor(mp + "nextn.enorm.weight", {kEmbd}, 1.0f);
+    m.add_f32_tensor(mp + "nextn.hnorm.weight", {kEmbd}, 1.0f);
+    m.add_f32_tensor(mp + "nextn.shared_head_norm.weight", {kEmbd}, 1.0f);
     m.write(model_path);
 }
 
@@ -3084,6 +3160,266 @@ int main() {
                        (tag + ": both concurrent slots match solo greedy generation bit-for-bit").c_str());
             }
         }
+    }
+
+    // 14. BasinKV multi-sequence (--basinkv --batch > 0): Qwen4, Qwen35 (incl. --batch-mtp), and Inkling 2
+    //     parity against single-sequence execution across linear -> sparse steady state & 16-token block boundaries,
+    //     with both CUDA Graphs ON and --no-graphs, plus Engine::copy_seq() cloning.
+    if (basinkv_gpu_available()) {
+        std::vector<int32_t> p_long(268), p_short(45);
+        for (size_t i = 0; i < p_long.size(); ++i) p_long[i] = (int32_t) ((i * 7 + 3) % 60);
+        for (size_t i = 0; i < p_short.size(); ++i) p_short[i] = (int32_t) ((i * 11 + 5) % 60);
+        const int32_t dec_a[18] = {5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 11, 15, 19, 23};
+        const int32_t dec_b[18] = {6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50, 54, 58, 12, 16, 20, 24};
+
+        auto eval_chunks = [](Engine& eng, const std::vector<int32_t>& p, int chunk) {
+            for (size_t at = 0; at < p.size(); at += (size_t) chunk) {
+                const int m = (int) std::min<size_t>((size_t) chunk, p.size() - at);
+                eng.eval(p.data() + at, m, at + (size_t) m == p.size());
+            }
+        };
+
+        auto verify_arch_batch = [&](const std::string& label, const fs::path& model_file,
+                                     const std::string& kv_quant, bool has_mtp_draft,
+                                     bool check_batch_mtp, bool basinkv_qsa = false) {
+            auto make_opts = [&](int batch, bool graphs, bool batch_mtp = false) {
+                Options o;
+                o.model = model_file.string();
+                o.max_context = 512;
+                o.prompt_batch = 64;
+                o.threads = 2;
+                o.kv_grow = false;
+                o.freeze_experts = true;
+                o.cpu_share = 0.0f;
+                o.basinkv = true;
+                o.basinkv_resident = 256;
+                o.basinkv_cap = 4;
+                o.basinkv_kv_quant = kv_quant;
+                o.basinkv_qsa = basinkv_qsa;
+                o.batch = batch;
+                o.graphs = graphs;
+                o.batch_mtp = batch_mtp;
+                o.draft = has_mtp_draft;
+                o.window = has_mtp_draft ? 2 : 1;
+                return o;
+            };
+
+            std::vector<float> ref_long, ref_short;
+            try {
+                auto eng = Engine::open(make_opts(0, false));
+                eng->reset();
+                eval_chunks(*eng, p_long, 64);
+                for (int32_t t : dec_a) eng->eval(&t, 1, true);
+                ref_long.assign(eng->logits(), eng->logits() + eng->n_vocab());
+
+                eng->reset();
+                eval_chunks(*eng, p_short, 64);
+                for (int32_t t : dec_b) eng->eval(&t, 1, true);
+                ref_short.assign(eng->logits(), eng->logits() + eng->n_vocab());
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  BasinKV single-seq ref (%s) failed: %s\n", label.c_str(), e.what());
+            }
+            expect(!ref_long.empty() && !ref_short.empty(),
+                   (label + ": BasinKV single-sequence reference runs cleanly").c_str());
+            if (ref_long.empty() || ref_short.empty()) return;
+
+            for (bool graphs : {false, true}) {
+                bool ok = false;
+                try {
+                    auto eng = Engine::open(make_opts(2, graphs));
+                    if (eng->sequences() == 1) {
+                        // Architecture dropped --batch on this backend (e.g. Inkling 2 on HIP): verify clean fallback
+                        eval_chunks(*eng, p_long, 64);
+                        for (int32_t t : dec_a) eng->eval(&t, 1, true);
+                        double md = 0.0;
+                        for (int v = 0; v < eng->n_vocab(); ++v)
+                            md = std::max(md, std::fabs((double) eng->logits()[v] - (double) ref_long[(size_t) v]));
+                        ok = std::isfinite(md) && md < 1e-3;
+                    } else {
+                        // Seq 1: long context (> 256 sparse steady state), cloned to Seq 0 via copy_seq(1, 0);
+                        // Seq 2: short context (<= 256 linear hot slab). All 3 decode concurrently via step().
+                        eng->bind(1);
+                        eng->reset();
+                        eval_chunks(*eng, p_long, 64);
+                        eng->copy_seq(1, 0);
+
+                        eng->bind(2);
+                        eng->reset();
+                        eval_chunks(*eng, p_short, 64);
+
+                        for (int s = 0; s < 18; ++s) {
+                            const int seqs[3] = {0, 1, 2};
+                            const int32_t toks[3] = {dec_a[s], dec_a[s], dec_b[s]};
+                            eng->step(seqs, toks, 3);
+                        }
+                        double md0 = 0.0, md1 = 0.0, md2 = 0.0;
+                        const float* l0 = eng->logits_of(0);
+                        const float* l1 = eng->logits_of(1);
+                        const float* l2 = eng->logits_of(2);
+                        for (int v = 0; v < eng->n_vocab(); ++v) {
+                            md0 = std::max(md0, std::fabs((double) l0[v] - (double) ref_long[(size_t) v]));
+                            md1 = std::max(md1, std::fabs((double) l1[v] - (double) ref_long[(size_t) v]));
+                            md2 = std::max(md2, std::fabs((double) l2[v] - (double) ref_short[(size_t) v]));
+                        }
+                        ok = eng->sequences() == 3 && std::isfinite(md0) && std::isfinite(md1) && std::isfinite(md2) &&
+                             md0 < 1e-3 && md1 < 1e-3 && md2 < 1e-3 && cudaGetLastError() == cudaSuccess;
+                        // When an embedded MTP draft block is present, non-MTP step() skips il == n_layer_;
+                        // verify copying a step()-decoded sequence back to seq 0 and running save_rows(),
+                        // multi-turn eval()/read(), and draft() zero-pads the MTP BasinKV layer seamlessly.
+                        if (ok && has_mtp_draft) {
+                            eng->bind(0);
+                            eng->copy_seq(1, 0);
+                            const int64_t pos_after_step = eng->pos();
+                            if (eng->row_bytes() > 0 && pos_after_step > 0) {
+                                std::vector<uint8_t> parked((size_t) pos_after_step * eng->row_bytes());
+                                eng->save_rows(0, pos_after_step, parked.data());
+                            }
+                            const int32_t turn2[6] = {3, 5, 7, 11, 13, 17};
+                            eng->eval(turn2, 6, true);
+                            for (int v = 0; v < eng->n_vocab(); ++v) {
+                                if (!std::isfinite(eng->logits()[v])) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if (eng->drafts()) {
+                                float gprob = 0.f;
+                                const int32_t gtok = eng->draft(19, 0, &gprob);
+                                ok = ok && gtok >= 0 && gtok < eng->n_vocab() && std::isfinite(gprob);
+                            }
+                            ok = ok && cudaGetLastError() == cudaSuccess;
+                        }
+                        if (!ok)
+                            std::fprintf(stderr, "  BasinKV batch (%s, graphs=%d) diffs: md0=%g md1=%g md2=%g\n",
+                                         label.c_str(), (int) graphs, md0, md1, md2);
+                    }
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "  BasinKV batch (%s, graphs=%d) failed: %s\n",
+                                 label.c_str(), (int) graphs, e.what());
+                }
+                expect(ok, (label + (graphs ? ": --basinkv --batch 2 + copy_seq (CUDA graphs) matches single-seq"
+                                            : ": --basinkv --batch 2 + copy_seq (--no-graphs) matches single-seq"))
+                               .c_str());
+            }
+
+            if (check_batch_mtp) {
+                bool mtp_ok = false;
+                try {
+                    auto eng = Engine::open(make_opts(2, true, /*batch_mtp=*/true));
+                    if (eng->steps_guesses() && eng->sequences() == 3) {
+                        eng->bind(1);
+                        eng->reset();
+                        eval_chunks(*eng, p_long, 64);
+                        eng->bind(2);
+                        eng->reset();
+                        eval_chunks(*eng, p_short, 64);
+
+                        int idx1 = 0, idx2 = 0;
+                        while (idx1 < 18 || idx2 < 18) {
+                            if (idx1 < 18 && idx2 < 18) {
+                                const int seqs[2] = {1, 2};
+                                const int32_t feed[2] = {dec_a[idx1], dec_b[idx2]};
+                                int32_t guesses[2] = {-1, -1};
+                                eng->draft_many(seqs, feed, 2, guesses);
+                                // Exercise both accepted (2 tokens when room >= 2 & even step) and rejected (1 token)
+                                const bool acc1 = (idx1 + 1 < 18) && ((idx1 % 2) == 0);
+                                const bool acc2 = (idx2 + 1 < 18) && ((idx2 % 3) == 0);
+                                guesses[0] = (idx1 + 1 < 18) ? (acc1 ? dec_a[idx1 + 1] : ((dec_a[idx1 + 1] + 1) % 60)) : -1;
+                                guesses[1] = (idx2 + 1 < 18) ? (acc2 ? dec_b[idx2 + 1] : ((dec_b[idx2 + 1] + 1) % 60)) : -1;
+                                eng->step(seqs, feed, 2, guesses);
+                                const int kept[2] = {acc1 ? 2 : 1, acc2 ? 2 : 1};
+                                eng->keep_step(kept);
+                                idx1 += kept[0];
+                                idx2 += kept[1];
+                            } else if (idx1 < 18) {
+                                const int seqs[1] = {1};
+                                const int32_t feed[1] = {dec_a[idx1++]};
+                                eng->step(seqs, feed, 1);
+                            } else {
+                                const int seqs[1] = {2};
+                                const int32_t feed[1] = {dec_b[idx2++]};
+                                eng->step(seqs, feed, 1);
+                            }
+                        }
+                        // Compare final next-token step against single-seq speculative window() + keep() following
+                        // the exact same accept/reject schedule (and verify short-context <= resident is also
+                        // exact against 1-token-at-a-time single-seq reference).
+                        const int32_t fin_tok = 7;
+                        auto run_single_spec = [&](const std::vector<int32_t>& prompt,
+                                                   const int32_t* dec,
+                                                   int mod_accept) {
+                            auto ref_e = Engine::open(make_opts(0, false));
+                            ref_e->reset();
+                            eval_chunks(*ref_e, prompt, 64);
+                            int idx = 0;
+                            while (idx < 18) {
+                                const bool has_g = (idx + 1 < 18);
+                                const bool acc = has_g && ((idx % mod_accept) == 0);
+                                if (has_g) {
+                                    float dummy_p = 0.0f;
+                                    (void) ref_e->draft(dec[idx], 0, &dummy_p);
+                                    const int32_t w[2] = {
+                                        dec[idx],
+                                        acc ? dec[idx + 1] : ((dec[idx + 1] + 1) % 60),
+                                    };
+                                    ref_e->window(w, 2);
+                                    const int k = acc ? 2 : 1;
+                                    ref_e->keep(k);
+                                    idx += k;
+                                } else {
+                                    ref_e->eval(&dec[idx], 1, true);
+                                    ++idx;
+                                }
+                            }
+                            ref_e->eval(&fin_tok, 1, true);
+                            return std::vector<float>(ref_e->logits(), ref_e->logits() + ref_e->n_vocab());
+                        };
+                        std::vector<float> rl2 = run_single_spec(p_long, dec_a, 2);
+                        std::vector<float> rs2 = run_single_spec(p_short, dec_b, 3);
+
+                        // Also check short-context against non-speculative 1-token-at-a-time eval
+                        auto ref_1tok = Engine::open(make_opts(0, false));
+                        ref_1tok->reset();
+                        eval_chunks(*ref_1tok, p_short, 64);
+                        for (int32_t t : dec_b) ref_1tok->eval(&t, 1, true);
+                        ref_1tok->eval(&fin_tok, 1, true);
+                        std::vector<float> rs_1tok(ref_1tok->logits(), ref_1tok->logits() + ref_1tok->n_vocab());
+
+                        const int seqs[2] = {1, 2};
+                        const int32_t feed[2] = {fin_tok, fin_tok};
+                        eng->step(seqs, feed, 2);
+                        double md1 = 0.0, md2 = 0.0, md2_1tok = 0.0;
+                        for (int v = 0; v < eng->n_vocab(); ++v) {
+                            md1 = std::max(md1, std::fabs((double) eng->logits_of(0)[v] - (double) rl2[(size_t) v]));
+                            md2 = std::max(md2, std::fabs((double) eng->logits_of(1)[v] - (double) rs2[(size_t) v]));
+                            md2_1tok = std::max(md2_1tok, std::fabs((double) eng->logits_of(1)[v] - (double) rs_1tok[(size_t) v]));
+                        }
+                        mtp_ok = std::isfinite(md1) && std::isfinite(md2) && std::isfinite(md2_1tok) &&
+                                 md1 < 1e-3 && md2 < 1e-3 && md2_1tok < 1e-3 &&
+                                 cudaGetLastError() == cudaSuccess;
+                        if (!mtp_ok)
+                            std::fprintf(stderr, "  BasinKV --batch-mtp (%s) diffs: md1=%g md2=%g md2_1tok=%g\n",
+                                         label.c_str(), md1, md2, md2_1tok);
+                    }
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "  BasinKV --batch-mtp (%s) failed: %s\n", label.c_str(), e.what());
+                }
+                expect(mtp_ok, (label + ": --basinkv --batch 2 --batch-mtp accept+reject matches single-seq").c_str());
+            }
+        };
+
+        const fs::path q4_bkv_path = tmp.path / "qwen4_bkv_batch.gguf";
+        write_synthetic_qwen4_draft(q4_bkv_path);
+        verify_arch_batch("Qwen4", q4_bkv_path, "wht_int4", true, false);
+#if !defined(STRATA_GPU_METAL)
+        verify_arch_batch("Qwen4-QSA", tmp.path / "qwen4_basinkv_qsa.gguf", "wht_int4", true, false, true);
+#endif
+
+        const fs::path q35_bkv_path = tmp.path / "qwen35_bkv_batch.gguf";
+        write_synthetic_qwen35_draft(q35_bkv_path);
+        verify_arch_batch("Qwen35", q35_bkv_path, "int8", true, true);
+
+        verify_arch_batch("Inkling2", inkling_path, "wht_int4", false, false);
     }
 
     std::printf("%d checks, %d failed\n", checks, failed);
