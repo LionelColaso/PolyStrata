@@ -486,6 +486,91 @@ void write_synthetic_qwen4_nvfp4(const fs::path& model_path) {
     m.write(model_path);
 }
 
+// Synthetic Qwen4 with s_dim == 128 and merged attn_qkv_gate + ssm_beta_alpha to exercise q4_gdn_decode_fused(_seqs),
+// multi-token BasinKV window(2..4) CUDA Graph capture, and R=2 halved step() parity.
+void write_synthetic_qwen4_s128(const fs::path& model_path) {
+    constexpr uint32_t kLayers = 2, kEmbd = 256, kVocab = 64, kHc = 4, kHcLr = 64, kHcDim = kHc * kEmbd;
+    constexpr uint32_t kExp = 8, kUsed = 2, kFfExp = 64, kFfSh = 64;
+    constexpr uint32_t kHead = 4, kKv = 2, kDim = 128, kRot = 64;
+    constexpr uint32_t kSDim = 128, kKHeads = 2, kVHeads = 4, kDInner = kVHeads * kSDim;
+    constexpr uint32_t kConvDim = 2 * kKHeads * kSDim + kDInner, kConv = 4;
+    constexpr uint32_t kIdxHeads = 4, kIdxDim = 128, kIdxTopK = 16;
+
+    GgufBuilder m;
+    m.add_str("general.architecture", "qwen4exp");
+    m.add_u32("qwen4exp.block_count", kLayers);
+    m.add_u32("qwen4exp.embedding_length", kEmbd);
+    m.add_u32("qwen4exp.vocab_size", kVocab);
+    m.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+    m.add_u32("qwen4exp.expert_count", kExp);
+    m.add_u32("qwen4exp.expert_used_count", kUsed);
+    m.add_u32("qwen4exp.expert_feed_forward_length", kFfExp);
+    m.add_u32("qwen4exp.expert_shared_feed_forward_length", kFfSh);
+    m.add_u32("qwen4exp.hyper_connection.count", kHc);
+    m.add_u32("qwen4exp.hyper_connection.low_rank", kHcLr);
+    m.add_u32("qwen4exp.attention.head_count", kHead);
+    m.add_u32("qwen4exp.attention.head_count_kv", kKv);
+    m.add_u32("qwen4exp.attention.key_length", kDim);
+    m.add_u32("qwen4exp.attention.value_length", kDim);
+    m.add_u32("qwen4exp.rope.dimension_count", kRot);
+    m.add_f32("qwen4exp.rope.freq_base", 10000000.0f);
+    m.add_u32("qwen4exp.ssm.state_size", kSDim);
+    m.add_u32("qwen4exp.ssm.group_count", kKHeads);
+    m.add_u32("qwen4exp.ssm.time_step_rank", kVHeads);
+    m.add_u32("qwen4exp.ssm.inner_size", kDInner);
+    m.add_u32("qwen4exp.ssm.conv_kernel", kConv);
+    m.add_u32_arr("qwen4exp.attention.recurrent_layers", {1u, 0u});
+    m.add_u32_arr("qwen4exp.attention.compress_ratios", {0u, 4u});
+    m.add_u32("qwen4exp.attention.indexer.head_count", kIdxHeads);
+    m.add_u32("qwen4exp.attention.indexer.key_length", kIdxDim);
+    m.add_u32("qwen4exp.attention.indexer.top_k", kIdxTopK);
+
+    uint32_t seed = 300;
+    m.add_q8_0_tensor("token_embd.weight", {kEmbd, kVocab}, ++seed);
+    m.add_q8_0_tensor("output.weight", {kEmbd, kVocab}, ++seed);
+    m.add_f32_tensor("output_hc_norm.weight", {kHcDim}, 1.0f);
+    m.add_q8_0_tensor("output_hc_down.weight", {kHcDim, kHcLr}, ++seed);
+    m.add_q8_0_tensor("output_hc_up.weight", {kHcLr, kHcDim}, ++seed);
+
+    for (uint32_t il = 0; il < kLayers; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        m.add_f32_tensor(p + "hc_attn_norm.weight", {kHcDim}, 1.0f);
+        m.add_q8_0_tensor(p + "hc_attn_down_inject.weight", {kHcDim, kHcLr + kHc}, ++seed);
+        m.add_q8_0_tensor(p + "hc_attn_up.weight", {kHcLr, kHcDim}, ++seed);
+        m.add_f32_tensor(p + "hc_ffn_norm.weight", {kHcDim}, 1.0f);
+        m.add_q8_0_tensor(p + "hc_ffn_down_inject.weight", {kHcDim, kHcLr + kHc}, ++seed);
+        m.add_q8_0_tensor(p + "hc_ffn_up.weight", {kHcLr, kHcDim}, ++seed);
+        if (il == 0) {
+            m.add_q8_0_tensor(p + "attn_qkv_gate.weight", {kEmbd, kConvDim + kDInner}, ++seed);
+            m.add_q8_0_tensor(p + "ssm_beta_alpha.weight", {kEmbd, 2 * kVHeads}, ++seed);
+            m.add_f32_tensor(p + "ssm_conv1d.weight", {kConv, kConvDim}, 0.1f);
+            m.add_f32_tensor(p + "ssm_dt.bias", {kVHeads}, 0.0f);
+            m.add_f32_tensor(p + "ssm_a", {kVHeads}, -0.5f);
+            m.add_f32_tensor(p + "ssm_norm.weight", {kSDim}, 1.0f);
+            m.add_q8_0_tensor(p + "ssm_out.weight", {kDInner, kEmbd}, ++seed);
+        } else {
+            m.add_q8_0_tensor(p + "attn_q.weight", {kEmbd, 2 * kHead * kDim}, ++seed);
+            m.add_q8_0_tensor(p + "attn_k.weight", {kEmbd, kKv * kDim}, ++seed);
+            m.add_q8_0_tensor(p + "attn_v.weight", {kEmbd, kKv * kDim}, ++seed);
+            m.add_f32_tensor(p + "attn_q_norm.weight", {kDim}, 1.0f);
+            m.add_f32_tensor(p + "attn_k_norm.weight", {kDim}, 1.0f);
+            m.add_q8_0_tensor(p + "attn_output.weight", {kHead * kDim, kEmbd}, ++seed);
+            m.add_q8_0_tensor(p + "indexer.q_proj.weight", {kEmbd, kIdxHeads * kIdxDim}, ++seed);
+            m.add_q8_0_tensor(p + "indexer.k_proj.weight", {kEmbd, kIdxDim}, ++seed);
+            m.add_f32_tensor(p + "indexer.q_norm.weight", {kIdxDim}, 1.0f);
+            m.add_f32_tensor(p + "indexer.k_norm.weight", {kIdxDim}, 1.0f);
+        }
+        m.add_f32_tensor(p + "ffn_gate_inp.weight", {kEmbd, kExp}, 0.02f);
+        m.add_f32_tensor(p + "ffn_gate_inp_shexp.weight", {kEmbd}, 0.01f);
+        m.add_q8_0_tensor(p + "ffn_gate_shexp.weight", {kEmbd, kFfSh}, ++seed);
+        m.add_q8_0_tensor(p + "ffn_up_shexp.weight", {kEmbd, kFfSh}, ++seed);
+        m.add_q8_0_tensor(p + "ffn_down_shexp.weight", {kFfSh, kEmbd}, ++seed);
+        m.add_q8_0_tensor(p + "ffn_gate_up_exps.weight", {kEmbd, 2 * kFfExp, kExp}, ++seed);
+        m.add_q8_0_tensor(p + "ffn_down_exps.weight", {kFfExp, kEmbd, kExp}, ++seed);
+    }
+    m.write(model_path);
+}
+
 void write_synthetic_qwen4_draft(const fs::path& model_path) {
     constexpr uint32_t kTrunk = 1, kNextn = 1, kAll = kTrunk + kNextn;
     constexpr uint32_t kEmbd = 256, kVocab = 512, kHc = 4, kHcDim = kHc * kEmbd, kHcLr = 64;
@@ -3420,6 +3505,177 @@ int main() {
         verify_arch_batch("Qwen35", q35_bkv_path, "int8", true, true);
 
         verify_arch_batch("Inkling2", inkling_path, "wht_int4", false, false);
+
+        // 13b. Qwen4 s_dim=128 fused GDN multi-seq (q4_gdn_decode_fused_seqs), multi-token BasinKV window(2..4)
+        //      CUDA Graph capture across resident_tokens & block boundaries, and multi-chunk differential UVA reseed.
+        const fs::path q4_s128_path = tmp.path / "qwen4_s128.gguf";
+        write_synthetic_qwen4_s128(q4_s128_path);
+        verify_arch_batch("Qwen4-s128", q4_s128_path, "wht_int4", false, false);
+
+        // 11a. BasinKV multi-token window(2..4) + keep(1..4) CUDA Graphs ON vs --no-graphs parity across
+        //      short-context (<= 256), crossing resident_tokens (254 -> 258), and long-context (> 256) block edges.
+        {
+            auto run_bkv_windows = [&](bool graphs) {
+                Options o;
+                o.model = q4_s128_path.string();
+                o.max_context = 512;
+                o.prompt_batch = 64;
+                o.threads = 2;
+                o.kv_grow = false;
+                o.freeze_experts = true;
+                o.cpu_share = 0.0f;
+                o.basinkv = true;
+                o.basinkv_resident = 256;
+                o.basinkv_cap = 4;
+                o.basinkv_kv_quant = "wht_int4";
+                o.window = 4;
+                o.graphs = graphs;
+                auto eng = Engine::open(o);
+                eng->reset();
+                // Multi-chunk prefill to pos=250 (short-context), then window(4) + keep(2), window(4) crossing 256!
+                std::vector<int32_t> pre(250);
+                for (size_t i = 0; i < pre.size(); ++i) pre[i] = (int32_t) ((i * 5 + 1) % 60);
+                eval_chunks(*eng, pre, 50);
+                const int32_t w_short[4] = {11, 12, 13, 14};
+                eng->window(w_short, 4);   // records short-context window(4) graph (250..253 <= 256)
+                eng->keep(2);              // pos=252, short-context UVA truncate
+                eng->window(w_short, 4);   // replays short-context window(4) graph (252..255 <= 256)
+                eng->keep(2);              // pos=254
+                const int32_t w_cross[4] = {21, 22, 23, 24};
+                eng->window(w_cross, 4);   // crosses resident_tokens (254..257 > 256 -> head_key=30)
+                eng->keep(3);              // pos=257 (long-context)
+                // Incremental multi-chunk prefill in long context (exercises differential UVA rebuild_hot_slab_for_len)
+                std::vector<int32_t> inc(62);
+                for (size_t i = 0; i < inc.size(); ++i) inc[i] = (int32_t) ((i * 9 + 7) % 60);
+                eval_chunks(*eng, inc, 31);   // pos=319 (1 token before 16-tok block boundary 320)
+                for (int step = 0; step < 5; ++step) {
+                    const int32_t w_long[4] = {
+                        (int32_t) ((step * 3 + 5) % 60),
+                        (int32_t) ((step * 3 + 6) % 60),
+                        (int32_t) ((step * 3 + 7) % 60),
+                        (int32_t) ((step * 3 + 8) % 60),
+                    };
+                    const int wn = (step % 2 == 0) ? 4 : 3;
+                    eng->window(w_long, wn);
+                    eng->keep((step % 3) + 1);
+                }
+                const int32_t fin = 42;
+                eng->eval(&fin, 1, true);
+                return std::vector<float>(eng->logits(), eng->logits() + eng->n_vocab());
+            };
+            bool win_ok = false;
+            try {
+                const std::vector<float> ref_ng = run_bkv_windows(false);
+                const std::vector<float> got_gr = run_bkv_windows(true);
+                double md = 0.0;
+                for (size_t v = 0; v < ref_ng.size(); ++v)
+                    md = std::max(md, std::fabs((double) got_gr[v] - (double) ref_ng[v]));
+                win_ok = !ref_ng.empty() && std::isfinite(md) && md < 1e-4 && cudaGetLastError() == cudaSuccess;
+                if (!win_ok) std::fprintf(stderr, "  Qwen4-s128 BasinKV window(3..4) graph diff: md=%g\n", md);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  Qwen4-s128 BasinKV window(3..4) graph test failed: %s\n", e.what());
+            }
+            expect(win_ok, "Qwen4-s128: BasinKV multi-token window(3..4) + keep() CUDA Graphs matches --no-graphs");
+        }
+
+        // 11b. Partial-VRAM (!all_cached) Qwen4-s128: short-prefill stage_ring (n=48 < stage_ahead, cpu_share=0 & 0.25),
+        //      interleaved eval(48)->step(2)->eval(48)->end_read() prompt-buffer retention, and R=2 halved step() parity.
+        {
+            std::vector<int32_t> p96(96);
+            for (size_t i = 0; i < p96.size(); ++i) p96[i] = (int32_t) ((i * 13 + 3) % 60);
+
+            auto run_offload_ref = [&]() {
+                Options o;
+                o.model = q4_s128_path.string();
+                o.max_context = 256;
+                o.prompt_batch = 64;
+                o.threads = 2;
+                o.gpu_experts = false;
+                o.stage_ring = false;
+                o.cpu_share = 0.0f;
+                o.basinkv = true;
+                o.basinkv_resident = 256;
+                o.basinkv_cap = 4;
+                o.graphs = false;
+                auto eng = Engine::open(o);
+                eng->reset();
+                eng->eval(p96.data(), 48, false);
+                eng->eval(p96.data() + 48, 48, true);
+                eng->end_read();
+                for (int s = 0; s < 10; ++s) eng->eval(&dec_a[s], 1, true);
+                return std::vector<float>(eng->logits(), eng->logits() + eng->n_vocab());
+            };
+            std::vector<float> ref_off;
+            try {
+                ref_off = run_offload_ref();
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  Qwen4-s128 offload ref failed: %s\n", e.what());
+            }
+
+            for (const char* hmode : {"0", "1", ""}) {
+                ScopedEnv env_h("STRATA_POLY_STEP_HALVES", hmode[0] ? hmode : nullptr);
+                bool off_ok = false;
+                try {
+                    Options o;
+                    o.model = q4_s128_path.string();
+                    o.max_context = 256;
+                    o.prompt_batch = 64;
+                    o.threads = 2;
+                    o.gpu_experts = false;
+                    o.stage_ring = true;
+                    o.cpu_share = (hmode[0] == '0') ? 0.25f : 0.0f;
+                    o.basinkv = true;
+                    o.basinkv_resident = 256;
+                    o.basinkv_cap = 4;
+                    o.batch = 2;
+                    o.graphs = true;
+                    auto eng = Engine::open(o);
+                    if (eng->sequences() == 3 && !ref_off.empty()) {
+                        // Seq 1 & Seq 2 prefill 96 tokens via 48-tok stage_ring chunks; Seq 0 interleaves BYIELD-style
+                        // 48-tok piece -> R=2 step() on {1, 2} -> second 48-tok piece -> end_read().
+                        eng->bind(1);
+                        eng->reset();
+                        eng->eval(p96.data(), 48, false);
+                        eng->eval(p96.data() + 48, 48, true);
+                        eng->end_read();
+                        eng->copy_seq(1, 2);
+
+                        eng->bind(0);
+                        eng->reset();
+                        eng->eval(p96.data(), 48, false);
+                        for (int s = 0; s < 5; ++s) {
+                            const int seqs[2] = {1, 2};
+                            const int32_t toks[2] = {dec_a[s], dec_a[s]};
+                            eng->step(seqs, toks, 2);
+                        }
+                        eng->bind(0);
+                        eng->eval(p96.data() + 48, 48, true);
+                        eng->end_read();
+                        for (int s = 5; s < 10; ++s) {
+                            const int seqs[2] = {1, 2};
+                            const int32_t toks[2] = {dec_a[s], dec_a[s]};
+                            eng->step(seqs, toks, 2);
+                        }
+                        double md1 = 0.0, md2 = 0.0;
+                        for (int v = 0; v < eng->n_vocab(); ++v) {
+                            md1 = std::max(md1, std::fabs((double) eng->logits_of(0)[v] - (double) ref_off[(size_t) v]));
+                            md2 = std::max(md2, std::fabs((double) eng->logits_of(1)[v] - (double) ref_off[(size_t) v]));
+                        }
+                        off_ok = std::isfinite(md1) && std::isfinite(md2) && md1 < 1e-3 && md2 < 1e-3 &&
+                                 cudaGetLastError() == cudaSuccess;
+                        if (!off_ok)
+                            std::fprintf(stderr, "  Qwen4-s128 offload (halves=%s) diffs: md1=%g md2=%g\n",
+                                         hmode[0] ? hmode : "auto", md1, md2);
+                    }
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "  Qwen4-s128 offload (halves=%s) failed: %s\n",
+                                 hmode[0] ? hmode : "auto", e.what());
+                }
+                expect(off_ok, (std::string("Qwen4-s128 offload stage_ring + BYIELD + R=2 step (halves=") +
+                                (hmode[0] ? hmode : "auto") + ") matches single-seq")
+                                   .c_str());
+            }
+        }
     }
 
     std::printf("%d checks, %d failed\n", checks, failed);
