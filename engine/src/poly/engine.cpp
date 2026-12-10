@@ -5766,14 +5766,29 @@ void Engine::load(const Options& o) {
     }
 #endif
 #endif
+    if (!std::isfinite(opt_.prefill_cache_bias) || opt_.prefill_cache_bias < 0.f || opt_.prefill_cache_bias > 16.f)
+        throw std::runtime_error("--prefill-cache-bias must be a finite number in [0, 16]");
+    if (opt_.prefill_cache_bias_max != 0 &&
+        (opt_.prefill_cache_bias_max < kPrefillBiasMinTokens || opt_.prefill_cache_bias_max > kPrefillBiasMaxTokens))
+        throw std::runtime_error("--prefill-cache-bias-max must be 0 (unlimited) or in 32..1048576");
+    if (!std::isfinite(opt_.prefill_skip_weight) ||
+        !(opt_.prefill_skip_weight == -1.f || (opt_.prefill_skip_weight >= 0.f && opt_.prefill_skip_weight < 1.f)))
+        throw std::runtime_error("--prefill-skip-weight must be -1 (default) or a finite number in [0, 1)");
     load_geometry();
     {
         const MetaValue* ga = gg_->get("general.architecture");
         const bool is_qwen4 = ga && ga->s == "qwen4exp";
+        const bool is_qwen35 = ga && ga->s == "qwen35moe";
         if ((!opt_.draft_vocab_file.empty() || opt_.draft_head_q4) && !is_qwen4)
             throw std::runtime_error("--draft-vocab-file and --draft-head-q4 are supported only for qwen4exp");
         if (!opt_.ple_gguf.empty() && !is_qwen4)
             throw std::runtime_error("--ple-gguf is supported only for qwen4exp");
+        if (opt_.prefill_cache_bias > 0.f && !is_qwen35 && !is_qwen4)
+            throw std::runtime_error("--prefill-cache-bias is supported only for qwen35moe and qwen4exp");
+    }
+    if (opt_.prefill_cache_bias > 0.f || opt_.prefill_prefetch) {
+        std::fprintf(stderr, "strata-poly: prefill TTFT opt: cache_bias=%.3f (max=%d) prefetch=%s\n",
+                     opt_.prefill_cache_bias, opt_.prefill_cache_bias_max, opt_.prefill_prefetch ? "on" : "off");
     }
 #if defined(STRATA_GPU_METAL)
     std::fprintf(stderr, "strata-poly: Metal optimize=%s memory=%s kv=%s\n",
@@ -5811,6 +5826,18 @@ void Engine::load(const Options& o) {
         if (std::strcmp(v, "1") == 0) opt_.swap_adaptive = true;
         else if (std::strcmp(v, "0") == 0) opt_.swap_adaptive = false;
     }
+#if defined(STRATA_GPU_METAL)
+    metal_stage_sort_ = parse_metal_stage_sort_env(std::getenv("STRATA_METAL_STAGE_SORT"));
+    metal_stagers_ = parse_metal_stagers_env(std::getenv("STRATA_METAL_STAGERS"));
+    if (metal_stage_sort_ || metal_stagers_ != 4) {
+        std::fprintf(stderr, "strata-poly: Metal staging opt: stage_sort=%s stagers=%d\n",
+                     metal_stage_sort_ ? "on" : "off", metal_stagers_);
+    }
+#if defined(STRATA_HAS_METAL_SME)
+    // Validate STRATA_METAL_SME_LONG eagerly at load so bad env values fail fast.
+    (void) read_sme_prefill_env();
+#endif
+#endif
     // STRATA_POLY_STAGE_NEXT=1: --stage-next 1
     if (const char* v = std::getenv("STRATA_POLY_STAGE_NEXT"); v && *v) opt_.stage_next = v[0] != '0';
     else if (prefill_fast_enabled()) opt_.stage_next = true;
@@ -10533,6 +10560,252 @@ bool Engine::bell_job(uint32_t seq) {
     return false;
 }
 
+bool Engine::prefill_bias_active(int n) const {
+    return opt_.prefill_cache_bias > 0.f && !all_cached() && !block_pass_ && !in_step_ &&
+           n >= kStageRows && prefill_request_tokens_ > 0 &&
+           (opt_.prefill_cache_bias_max == 0 || prefill_request_tokens_ <= opt_.prefill_cache_bias_max);
+}
+
+bool Engine::moe_rows_ahead(int n) const {
+    return !prefill_bias_active(n) && opt_.stage_ahead > 0 && (n >= opt_.stage_ahead || shared_ahead_);
+}
+
+void Engine::sync_prefill_bias() {
+    if (!(opt_.prefill_cache_bias > 0.f) || all_cached()) return;
+    const size_t ne = (size_t) n_expert_;
+    const size_t total = layers_.size() * ne;
+    bool same = prefill_slot_mask_.size() == total;
+    for (size_t il = 0; il < layers_.size() && same; ++il) {
+        const Layer& L = layers_[il];
+        if (!L.moe) continue;
+        const size_t nslot = std::min(ne, L.slot.size());
+        for (size_t e = 0; e < nslot; ++e) {
+            if (prefill_slot_mask_[il * ne + e] != (uint8_t) (L.slot[e] != nullptr)) {
+                same = false;
+                break;
+            }
+        }
+    }
+    if (same) return;
+    std::vector<uint8_t> next_mask(total, 0);
+    for (size_t il = 0; il < layers_.size(); ++il) {
+        const Layer& L = layers_[il];
+        if (!L.moe) continue;
+        const size_t nslot = std::min(ne, L.slot.size());
+        for (size_t e = 0; e < nslot; ++e)
+            next_mask[il * ne + e] = (uint8_t) (L.slot[e] != nullptr);
+    }
+    slots_moved();
+    prefill_slot_mask_ = std::move(next_mask);
+}
+
+void Engine::route_prefill_cached(const Layer& L, int il, const float* scores, int32_t token, float bias, int* ids,
+                                  float* w, float* tmp, float* biased_buf) const {
+    for (int e = 0; e < n_expert_; ++e) biased_buf[e] = scores[e] + (L.slot[(size_t) e] ? bias : 0.f);
+    route(il, biased_buf, token, ids, w, tmp);
+    float mx = scores[ids[0]], sum = 0.f;
+    for (int k = 1; k < n_used_; ++k) mx = std::max(mx, scores[ids[k]]);
+    for (int k = 0; k < n_used_; ++k) sum += w[k] = std::exp(scores[ids[k]] - mx);
+    const float denom = std::max(sum, 6.103515625e-5f);
+    for (int k = 0; k < n_used_; ++k) w[k] /= denom;
+}
+
+float Engine::effective_prefill_skip_weight(bool pbias) const noexcept {
+    if (opt_.prefill_skip_weight >= 0.f) return opt_.prefill_skip_weight;
+    return pbias ? opt_.skip_weight : 0.f;
+}
+
+int64_t Engine::prune_prefill_tail_cold(const Layer& L, int il, int n, int32_t* ids, float* w, float threshold) const {
+    const float cut = threshold >= 0.f ? threshold : opt_.skip_weight;
+    if (cut <= 0.f || n <= 0 || n_used_ <= 0) return 0;
+    // Never drop Top-2 ranks (0, 1).
+    constexpr int kMinRank = 2;
+    if (kMinRank >= n_used_) return 0;
+    const float* esc = expert_route_scale(il);
+    const auto raw_prob = [&](int id, float wk) -> float {
+        if (esc && id >= 0 && id < n_expert_) {
+            const float s = esc[(size_t) id];
+            return (s != 0.f && std::isfinite(s)) ? (wk / s) : 0.f;
+        }
+        return wk;
+    };
+    int64_t dropped = 0;
+    for (int t = 0; t < n; ++t) {
+        int32_t* tid = ids + (size_t) t * n_used_;
+        float* tw = w + (size_t) t * n_used_;
+        float w_orig = 0.f;
+        for (int k = 0; k < n_used_; ++k) w_orig += raw_prob(tid[k], tw[k]);
+        if (!(std::isfinite(w_orig) && w_orig > 0.f)) continue;
+        float w_kept = 0.f;
+        int kept_cnt = 0;
+        bool pruned = false;
+        for (int k = 0; k < kMinRank; ++k) {
+            ++kept_cnt;
+            w_kept += raw_prob(tid[k], tw[k]);
+        }
+        for (int k = kMinRank; k < n_used_; ++k) {
+            const int id = tid[k];
+            const float rk = raw_prob(id, tw[k]);
+            const float rel = rk / w_orig;
+            if (id >= 0 && id < n_expert_ && !L.slot[(size_t) id] && rel < cut && kept_cnt > 0) {
+                tid[k] = -1;
+                tw[k] = 0.f;
+                pruned = true;
+                ++dropped;
+            } else {
+                ++kept_cnt;
+                w_kept += rk;
+            }
+        }
+        if (pruned && opt_.tail_renorm && std::isfinite(w_kept) && w_kept > 0.f) {
+            const float denom = std::max(w_kept, 6.103515625e-5f * w_orig);
+            const float ratio = w_orig / denom;
+            if (std::isfinite(ratio) && ratio > 0.f) {
+                for (int k = 0; k < n_used_; ++k)
+                    if (tid[k] >= 0) tw[k] *= ratio;
+            }
+        }
+    }
+    return dropped;
+}
+
+void Engine::prefetch_expert_pages(const Layer& L, const int32_t* experts, int m) const {
+#if defined(_WIN32)
+    (void) L;
+    (void) experts;
+    (void) m;
+#else
+    if (!experts || m <= 0 || !L.exp_gate || !L.exp_up || !L.exp_down || pool_uncached_ || views_.empty()) return;
+    const int il = (!layers_.empty() && &L >= layers_.data() && &L < layers_.data() + layers_.size())
+                       ? (int) (&L - layers_.data())
+                       : -1;
+    const int cap = std::min(m, 64);
+    const auto find_view = [&](const uint8_t* ptr, size_t len) -> const FileView* {
+        if (!ptr || len == 0) return nullptr;
+        for (const FileView& f : views_) {
+            if (f.base && ptr >= f.base && len <= f.bytes && (size_t) (ptr - f.base) <= f.bytes - len)
+                return &f;
+        }
+        return nullptr;
+    };
+#if defined(__APPLE__) || defined(__linux__)
+    struct PrefetchFds {
+        std::map<std::string, int> fd;
+        ~PrefetchFds() {
+            for (auto& [path, f] : fd)
+                if (f >= 0) ::close(f);
+        }
+    };
+    thread_local PrefetchFds mine;
+    const auto open_view_fd = [&](const FileView& v) -> int {
+        auto it = mine.fd.find(v.path);
+        if (it == mine.fd.end()) it = mine.fd.emplace(v.path, ::open(v.path.c_str(), O_RDONLY | O_CLOEXEC)).first;
+        return it->second;
+    };
+#endif
+#if defined(__APPLE__)
+    const auto advise = [&](const uint8_t* ptr, size_t len) {
+        const FileView* v = find_view(ptr, len);
+        if (!v) return;
+        const int fd = open_view_fd(*v);
+        if (fd < 0) return;
+        size_t off = (size_t) (ptr - v->base);
+        size_t rem = len;
+        while (rem > 0) {
+            const int chunk = (int) std::min<size_t>(rem, (size_t) INT_MAX);
+            struct radvisory ra;
+            ra.ra_offset = (off_t) off;
+            ra.ra_count = chunk;
+            (void) ::fcntl(fd, F_RDADVISE, &ra);
+            off += (size_t) chunk;
+            rem -= (size_t) chunk;
+        }
+    };
+#else
+    const size_t pg = (size_t) std::max<long>(::sysconf(_SC_PAGESIZE), 4096);
+    const auto advise = [&](const uint8_t* ptr, size_t len) {
+        if (!find_view(ptr, len)) return;
+        const uintptr_t a = (uintptr_t) ptr & ~(uintptr_t) (pg - 1);
+        const uintptr_t b = ((uintptr_t) ptr + len + pg - 1) & ~(uintptr_t) (pg - 1);
+        if (b > a) (void) ::madvise((void*) a, b - a, MADV_WILLNEED);
+    };
+#endif
+    for (int i = 0; i < cap; ++i) {
+        const int32_t e = experts[i];
+        if (e < 0 || e >= n_expert_) continue;
+        if (L.slot[(size_t) e]) continue;
+        if (il >= 0 && (pool_has(il, e) || mirror(il, e))) continue;
+        const size_t ue = (size_t) e;
+        advise(L.exp_gate + ue * L.gu_stride, L.gu_bytes);
+        advise(L.exp_up + ue * L.u_stride, L.u_bytes);
+        advise(L.exp_down + ue * L.d_bytes, L.d_bytes);
+    }
+#endif
+}
+
+#if defined(STRATA_GPU_METAL)
+bool Engine::parse_metal_stage_sort_env(const char* raw) {
+    if (!raw || !*raw) return false;
+    std::string s(raw);
+    for (char& c : s) c = (char) std::tolower((unsigned char) c);
+    if (s == "0" || s == "false" || s == "off") return false;
+    if (s == "1" || s == "true" || s == "on") return true;
+    throw std::runtime_error(std::string("invalid STRATA_METAL_STAGE_SORT (expected 0/1/on/off): ") + raw);
+}
+
+int Engine::parse_metal_stagers_env(const char* raw) {
+    if (!raw || !*raw) return 4;
+    char* end = nullptr;
+    const long v = std::strtol(raw, &end, 10);
+    if (end == raw || *end != '\0' || v < 1 || v > 16)
+        throw std::runtime_error(std::string("invalid STRATA_METAL_STAGERS (expected integer in 1..16): ") + raw);
+    return (int) v;
+}
+
+void Engine::metal_stage_copy(const Layer& L, int il, const int32_t* experts, int m, uint8_t* dst, Workers& pool,
+                              std::vector<StageCopyItem>& scratch_order) const {
+    const size_t step = L.gu_step, down_at = pad((size_t) m * step);
+    const auto put = [&](void* to, const void* src, size_t bytes) {
+        if (stream_stage_) stage_copy_streaming(to, src, bytes);
+        else std::memcpy(to, src, bytes);
+    };
+    const auto copy_piece = [&](size_t j, size_t e, int phase) {
+        const uint8_t* in = pool_has(il, (int) e);
+        const bool mapped = (!pool_ && opt_.ram_experts_mib < 0 && !bounded_pinned_) ||
+                            (!kept_.empty() && kept_[(size_t) il * n_expert_ + e]);
+        const auto get = [&](uint8_t* to, const uint8_t* src, size_t n, size_t off) {
+            if (in) put(to, in + off, n);
+            else if (mapped || !read_file(to, src, n)) put(to, src, n);
+        };
+        if (phase == 0) get(dst + j * step, L.exp_gate + e * L.gu_stride, L.gu_bytes, 0);
+        else if (phase == 1) get(dst + j * step + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes, L.gu_bytes);
+        else get(dst + down_at + j * L.d_bytes, L.exp_down + e * L.d_bytes, L.d_bytes, L.gu2());
+    };
+    if (m > 0) {
+        if (metal_stage_sort_) {
+            scratch_order.clear();
+            scratch_order.reserve((size_t) m);
+            for (int j = 0; j < m; ++j) scratch_order.push_back({experts[j], j});
+            std::sort(scratch_order.begin(), scratch_order.end(), [](const StageCopyItem& a, const StageCopyItem& b) {
+                return a.expert != b.expert ? a.expert < b.expert : a.j < b.j;
+            });
+            pool.run(3 * m, [&](int i) {
+                const int phase = i / m;
+                const StageCopyItem item = scratch_order[(size_t) (i % m)];
+                copy_piece((size_t) item.j, (size_t) item.expert, phase);
+            });
+        } else {
+            pool.run(3 * m, [&](int i) {
+                const size_t j = (size_t) i / 3;
+                copy_piece(j, (size_t) experts[j], i % 3);
+            });
+        }
+    }
+    std::memset(dst + down_at + (size_t) m * L.d_bytes, 0, kTail);
+    std::atomic_thread_fence(std::memory_order_release);
+}
+#endif
+
 // m experts from the mapped file into the staging buffer: gate and up of each back to back from the start, the
 // downs after them.  The two pinned buffers take turns, so the workers fill one while the other uploads.  `alone`:
 // stagers_ fill them, while the workers compute experts.
@@ -10567,26 +10840,8 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
         const int il = (int) (&L - layers_.data());
         if (!host_dropped_.empty())
             for (int j = 0; j < m; ++j) clear_host_dropped(il, (size_t) experts[j]);
-        const auto put = [&](void* to, const void* src, size_t bytes) {
-            if (stream_stage_) stage_copy_streaming(to, src, bytes);
-            else std::memcpy(to, src, bytes);
-        };
-        const auto copy = [&](int i) {
-            const size_t j = (size_t) i / 3, e = (size_t) experts[j];
-            const uint8_t* in = pool_has(il, (int) e);
-            const bool mapped = (!pool_ && opt_.ram_experts_mib < 0 && !bounded_pinned_) ||
-                                (!kept_.empty() && kept_[(size_t) il * n_expert_ + e]);
-            const auto get = [&](uint8_t* to, const uint8_t* src, size_t n, size_t off) {
-                if (in) put(to, in + off, n);
-                else if (mapped || !read_file(to, src, n)) put(to, src, n);
-            };
-            if (i % 3 == 0) get(dst + j * step, L.exp_gate + e * L.gu_stride, L.gu_bytes, 0);
-            else if (i % 3 == 1) get(dst + j * step + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes, L.gu_bytes);
-            else get(dst + down_at + j * L.d_bytes, L.exp_down + e * L.d_bytes, L.d_bytes, L.gu2());
-        };
-        if (m > 0) (alone ? *stagers_ : *workers_).run(3 * m, copy);
-        std::memset(dst + down_at + (size_t) m * L.d_bytes, 0, kTail);
-        std::atomic_thread_fence(std::memory_order_release);
+        if (alone && !stagers_) stagers_ = std::make_unique<Workers>(metal_stagers_);
+        metal_stage_copy(L, il, experts, m, dst, alone ? *stagers_ : *workers_, stage_order_);
         return;
     }
 #else
@@ -11439,41 +11694,160 @@ void Engine::mirror_keep(int il, int e, const uint8_t* vram) {
 }
 
 #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
-namespace {
-struct SmePrefillEnv {
-    bool enabled = false;
-    float share = 0.0f;
-    int min_rows = 24;
-    bool fp32 = false;
-};
+bool Engine::metal_cpu_has_sme() {
+    static const bool has_sme = [] {
+#if defined(__APPLE__)
+        int val = 0;
+        size_t len = sizeof(val);
+        if (sysctlbyname("hw.optional.arm.FEAT_SME", &val, &len, nullptr, 0) == 0 && len == sizeof(val))
+            return val != 0;
+#endif
+        return false;
+    }();
+    return has_sme;
+}
 
-SmePrefillEnv read_sme_prefill_env() {
+Engine::SmePrefillEnv Engine::parse_sme_prefill_env(const char* en, bool has_sme,
+                                                    const char* sh, const char* mr, const char* f32,
+                                                    const char* lng) {
     SmePrefillEnv cfg;
-    const char* en = std::getenv("STRATA_POLY_SME_PREFILL");
+    bool long_req = false;
+    if (lng && *lng) {
+        std::string s(lng);
+        for (char& c : s) c = (char) std::tolower((unsigned char) c);
+        if (s == "0" || s == "false" || s == "off") long_req = false;
+        else if (s == "1" || s == "true" || s == "on") long_req = true;
+        else throw std::runtime_error(std::string("invalid STRATA_METAL_SME_LONG (expected 0/1/on/off): ") + lng);
+    }
     if (en && std::strcmp(en, "0") == 0) return cfg;
-    const char* sh = std::getenv("STRATA_POLY_SME_SHARE");
-    if (sh && *sh) {
+    const auto is_auto = [](const char* s) {
+        return s && (s[0] == 'a' || s[0] == 'A') && (s[1] == 'u' || s[1] == 'U') &&
+               (s[2] == 't' || s[2] == 'T') && (s[3] == 'o' || s[3] == 'O') && s[4] == '\0';
+    };
+    if (is_auto(en) || ((!en || !*en) && long_req)) {
+        if (has_sme) {
+            cfg.enabled = true;
+            cfg.auto_mode = true;
+            cfg.share = 0.15f;
+        }
+    } else if (sh && *sh) {
         char* end = nullptr;
         const float v = std::strtof(sh, &end);
         if (end != sh && std::isfinite(v) && v > 0.0f) {
             cfg.enabled = true;
+            cfg.auto_mode = false;
             cfg.share = std::clamp(v, 0.0f, 1.0f);
         } else {
             return cfg;
         }
     } else if (en && std::strcmp(en, "1") == 0) {
         cfg.enabled = true;
+        cfg.auto_mode = false;
         cfg.share = 0.25f;
     } else {
         return cfg;
     }
-    if (const char* mr = std::getenv("STRATA_POLY_SME_MIN_ROWS"); mr && *mr)
-        cfg.min_rows = std::max(1, std::atoi(mr));
-    const char* f32 = std::getenv("STRATA_POLY_SME_FP32");
+    if (!cfg.enabled) return cfg;
+    if (sh && *sh) {
+        char* end = nullptr;
+        const float v = std::strtof(sh, &end);
+        if (end != sh && *end == '\0' && std::isfinite(v))
+            cfg.share = std::clamp(v, 0.0f, 1.0f);
+    }
+    if (mr && *mr) cfg.min_rows = std::max(1, std::atoi(mr));
     cfg.fp32 = (f32 && std::strcmp(f32, "1") == 0);
+    cfg.long_prefill = long_req;
     return cfg;
 }
-}  // namespace
+
+Engine::SmePrefillEnv Engine::read_sme_prefill_env() {
+    return parse_sme_prefill_env(std::getenv("STRATA_POLY_SME_PREFILL"), metal_cpu_has_sme(),
+                                 std::getenv("STRATA_POLY_SME_SHARE"), std::getenv("STRATA_POLY_SME_MIN_ROWS"),
+                                 std::getenv("STRATA_POLY_SME_FP32"), std::getenv("STRATA_METAL_SME_LONG"));
+}
+
+bool Engine::sme_prefill_eligible_for(const SmePrefillEnv& cfg, int n, bool pbias, bool ahead,
+                                      int gu_type, int u_type, int d_type) const noexcept {
+    if (!cfg.enabled || cfg.share <= 0.0f) return false;
+    if (!sme_can_dequant(gu_type) || !sme_can_dequant(u_type) || !sme_can_dequant(d_type)) return false;
+    if (cfg.auto_mode) {
+        if (cfg.long_prefill && n >= 64) return true;
+        return pbias && !ahead && n >= 24 && prefill_request_tokens_ > 0 && prefill_request_tokens_ <= 1024;
+    }
+    return n >= 64;
+}
+
+int Engine::select_sme_prefill_experts(const Layer& L, int il, const SmePrefillEnv& sme_env, int rr, int n_ahead) {
+    on_sme_.assign((size_t) n_expert_, 0);
+    sme_cand_.clear();
+    sme_experts_.clear();
+    const int min_rows = sme_env.share >= 0.999f ? 1 : sme_env.min_rows;
+    const int target_rows = sme_env.share >= 0.999f ? rr : (int) (sme_env.share * (float) rr);
+    const uint8_t* kept = kept_.empty() ? nullptr : kept_.data() + (size_t) il * n_expert_;
+    const auto is_ram_cold = [&](int e) -> bool {
+        return !L.slot[(size_t) e] && (pool_has(il, e) != nullptr || mirror(il, e) != nullptr);
+    };
+    const auto can_read_expert = [&](int e) -> bool {
+        if (L.slot[(size_t) e]) return gpu::host_view(L.slot[(size_t) e]) != nullptr;
+        if (pool_has(il, e) || mirror(il, e)) return true;
+        if (sme_env.auto_mode) {
+            return L.exp_gate != nullptr && L.exp_up != nullptr && L.exp_down != nullptr;
+        }
+        const bool ram_ok = (!pool_ && opt_.ram_experts_mib < 0 && !bounded_pinned_) || (kept && kept[e]);
+        return ram_ok && L.exp_gate != nullptr && L.exp_up != nullptr && L.exp_down != nullptr;
+    };
+    const bool check_ahead = sme_env.share < 0.999f && n_ahead > 0;
+    if (check_ahead) {
+        sme_in_ahead_.assign((size_t) n_expert_, 0);
+        const int lim = std::min(n_ahead, (int) L.ahead.size());
+        for (int i = 0; i < lim; ++i) {
+            const int32_t ae = L.ahead[(size_t) i];
+            if (ae >= 0 && ae < n_expert_) sme_in_ahead_[(size_t) ae] = 1;
+        }
+    }
+    for (int e = 0; e < n_expert_; ++e) {
+        // Cold-only auto-SME NEVER steals already-VRAM-cached hot experts onto CPU.
+        if (sme_env.auto_mode && L.slot[(size_t) e]) continue;
+        if (check_ahead && sme_in_ahead_[(size_t) e]) continue;
+        int e_min = min_rows;
+        if (sme_env.auto_mode) {
+            e_min = is_ram_cold(e) ? std::min(min_rows, 2) : std::min(min_rows, 4);
+        } else if (!L.slot[(size_t) e] && sme_env.share < 0.999f) {
+            e_min = std::min(min_rows, 8);
+        }
+        if (count_[(size_t) e] < e_min || !can_read_expert(e)) continue;
+        sme_cand_.push_back(e);
+    }
+    std::stable_sort(sme_cand_.begin(), sme_cand_.end(), [&](int32_t a, int32_t b) {
+        const bool ac = L.slot[(size_t) a] != nullptr;
+        const bool bc = L.slot[(size_t) b] != nullptr;
+        if (ac != bc) return !ac;
+        if (sme_env.auto_mode) {
+            const bool ar = is_ram_cold(a);
+            const bool br = is_ram_cold(b);
+            if (ar != br) return ar;
+        }
+        return count_[(size_t) a] > count_[(size_t) b];
+    });
+    const int disk_row_cap = sme_env.auto_mode ? std::max(1, target_rows / 2) : INT_MAX;
+    const int disk_exp_cap = sme_env.auto_mode ? 16 : INT_MAX;
+    int sme_cpu_rows = 0;
+    int disk_rows = 0;
+    int disk_exps = 0;
+    for (const int32_t e : sme_cand_) {
+        if (sme_cpu_rows >= target_rows) break;
+        const bool is_disk = sme_env.auto_mode && !L.slot[(size_t) e] && !is_ram_cold(e);
+        if (is_disk) {
+            if (disk_exps >= disk_exp_cap || disk_rows >= disk_row_cap) continue;
+            ++disk_exps;
+            disk_rows += count_[(size_t) e];
+        }
+        on_sme_[(size_t) e] = 1;
+        sme_experts_.push_back(e);
+        sme_cpu_rows += count_[(size_t) e];
+    }
+    return sme_cpu_rows;
+}
 #endif
 
 // A MoE layer for a prompt batch: the experts on the GPU, by llama.cpp's MMQ.  A row is a token and one
@@ -11621,7 +11995,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         throw std::logic_error("a prompt's experts with their buffers lent to the expert cache");
     const int rr = n * n_used_;
     const size_t cap = (size_t) rows_ * n_used_;
-    const bool ahead = opt_.stage_ahead > 0 && (n >= opt_.stage_ahead || shared_ahead_);
+    const bool pbias = prefill_bias_active(n);
+    const bool ahead = moe_rows_ahead(n);
     // STRATA_POLY_STAGE_RING: the staged rounds go through the buffer's two halves in turn, each copied on the upload
     // stream once the half is free and multiplied once it has arrived, so that the copy of a round goes on under the
     // multiplication of the one before it, the next layer's first rounds' under this layer's last.
@@ -11653,10 +12028,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     };
 #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
     const SmePrefillEnv sme_env = read_sme_prefill_env();
-    const bool sme_eligible = sme_env.enabled && sme_env.share > 0.0f && n >= 64 &&
-                              sme_can_dequant((int) L.gu_type) &&
-                              sme_can_dequant((int) L.u_type) &&
-                              sme_can_dequant((int) L.d_type);
+    const bool sme_eligible =
+        sme_prefill_eligible_for(sme_env, n, pbias, ahead, (int) L.gu_type, (int) L.u_type, (int) L.d_type);
     const bool spare = !sme_eligible && !ahead && opt_.cpu_share != 0 && !all_cached();   // the CPU may take some (below)
 #else
     const bool spare = !ahead && opt_.cpu_share != 0 && !all_cached();   // the CPU may take some (below)
@@ -11799,13 +12172,29 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // stretch of tokens each.
     const int parts = on_card ? 0 : std::min(workers_->threads(), (n + kStageRows - 1) / kStageRows);
     if (on_card) std::copy(h_ids_, h_ids_ + rr, ids_.begin());
+    if (parts > 0 && pbias && prefill_bias_tmp_.size() < (size_t) parts * (size_t) n_expert_)
+        prefill_bias_tmp_.resize((size_t) parts * (size_t) n_expert_);
     if (parts > 0) workers_->run(parts, [&](int p) {
         float* tmp = route_tmp_.data() + (size_t) p * 2 * n_expert_;
+        float* bbuf = pbias ? prefill_bias_tmp_.data() + (size_t) p * n_expert_ : nullptr;
         const int end = (int) ((int64_t) n * (p + 1) / parts);
-        for (int t = (int) ((int64_t) n * p / parts); t < end; ++t)
-            route(il, h_rl_ + (size_t) t * n_expert_, tok_ ? tok_[t] : -1, ids_.data() + (size_t) t * n_used_,
-                  w + (size_t) t * n_used_, tmp);
+        for (int t = (int) ((int64_t) n * p / parts); t < end; ++t) {
+            const float* sc = h_rl_ + (size_t) t * n_expert_;
+            const int32_t tok = tok_ ? tok_[t] : -1;
+            int32_t* id = ids_.data() + (size_t) t * n_used_;
+            float* wt = w + (size_t) t * n_used_;
+            if (pbias) route_prefill_cached(L, il, sc, tok, opt_.prefill_cache_bias, id, wt, tmp, bbuf);
+            else route(il, sc, tok, id, wt, tmp);
+        }
     });
+    // Invariant: when route_card() == true, d_ids_/d_wts_ were copied into host ids_/w above and are
+    // never read again; every downstream GPU consumer (placement, tab_/d_w, moe_sum) uses host-pruned ids_/w.
+    int64_t prefill_pruned = 0;
+    const float pf_skip = !block_pass_ ? effective_prefill_skip_weight(pbias) : 0.f;
+    if (pf_skip > 0.f && !all_cached()) {
+        prefill_pruned = prune_prefill_tail_cold(L, il, n, ids_.data(), w, pf_skip);
+        stats_.tail_experts += prefill_pruned;
+    }
     count_.assign((size_t) n_expert_, 0);
     for (int i = 0; i < rr; ++i) {
         const int32_t id = ids_[(size_t) i];
@@ -11843,40 +12232,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     if (sme_eligible) {
         sme_xn_host = static_cast<const float*>(gpu::host_view(xn_));
         if (sme_xn_host) {
-            on_sme_.assign((size_t) n_expert_, 0);
-            sme_cand_.clear();
-            sme_experts_.clear();
-            const int min_rows = sme_env.share >= 0.999f ? 1 : sme_env.min_rows;
-            const int target_rows = sme_env.share >= 0.999f ? rr : (int) (sme_env.share * (float) rr);
-            const uint8_t* kept = kept_.empty() ? nullptr : kept_.data() + (size_t) il * n_expert_;
-            const auto can_read_expert = [&](int e) -> bool {
-                if (L.slot[(size_t) e]) return gpu::host_view(L.slot[(size_t) e]) != nullptr;
-                if (pool_has(il, e) || mirror(il, e)) return true;
-                const bool ram_ok = (!pool_ && opt_.ram_experts_mib < 0 && !bounded_pinned_) || (kept && kept[e]);
-                return ram_ok && L.exp_gate != nullptr && L.exp_up != nullptr && L.exp_down != nullptr;
-            };
-            for (int e = 0; e < n_expert_; ++e) {
-                const int e_min = (!L.slot[(size_t) e] && sme_env.share < 0.999f) ? std::min(min_rows, 8) : min_rows;
-                if (count_[(size_t) e] < e_min || !can_read_expert(e)) continue;
-                if (sme_env.share < 0.999f && n_ahead > 0 &&
-                    std::find(L.ahead.begin(), L.ahead.begin() + n_ahead, e) != L.ahead.begin() + n_ahead)
-                    continue;
-                sme_cand_.push_back(e);
-            }
-            // Prioritize uncached cold experts first (saves GPU staging rounds on partial-VRAM models),
-            // then largest M_e first for maximum SME2 arithmetic intensity.
-            std::stable_sort(sme_cand_.begin(), sme_cand_.end(), [&](int32_t a, int32_t b) {
-                const bool ac = L.slot[(size_t) a] != nullptr;
-                const bool bc = L.slot[(size_t) b] != nullptr;
-                if (ac != bc) return !ac;
-                return count_[(size_t) a] > count_[(size_t) b];
-            });
-            for (const int32_t e : sme_cand_) {
-                if (sme_cpu_rows >= target_rows) break;
-                on_sme_[(size_t) e] = 1;
-                sme_experts_.push_back(e);
-                sme_cpu_rows += count_[(size_t) e];
-            }
+            sme_cpu_rows = select_sme_prefill_experts(L, il, sme_env, rr, n_ahead);
             if (!sme_experts_.empty()) {
                 sme_active = true;
                 sme_off_.assign((size_t) n_expert_, 0);
@@ -12057,10 +12413,12 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 wg = m;
                 wu = m + L.gu_bytes;
                 wd = m + L.gu2();
-            } else {
+            } else if ((!pool_ && opt_.ram_experts_mib < 0 && !bounded_pinned_) ||
+                       (!kept_.empty() && kept_[(size_t) il * n_expert_ + ue])) {
                 wg = L.exp_gate + ue * L.gu_stride;
                 wu = L.exp_up + ue * L.u_stride;
                 wd = L.exp_down + ue * L.d_bytes;
+                clear_host_dropped(il, ue);
             }
             SmeExpertJob job{};
             job.expert_id = e;
@@ -12123,6 +12481,9 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     const int rc = bounds[n_cached];   // the rows of the cached experts
     stats_.batch_cached += rc;
     stats_.batch_staged += rg - rc;
+    if (opt_.prefill_prefetch && n_round > 0 && round_[1] > round_[0]) {
+        prefetch_expert_pages(L, group_.data() + round_[0], round_[1] - round_[0]);
+    }
 
     const float limit = clamp_exp_[(size_t) il];
     const int gt = (int) L.gu_type, ut = (int) L.u_type, dt = (int) L.d_type;
@@ -12200,11 +12561,11 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 }
         }
 #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
-        // When sme_active && rg > 0, moe_sum() multiplies w[i]==0.0f by dx_[i], so zero dx_ to stay NaN-safe;
-        // when rg == 0, moe_sum() is skipped and dx_ is never read.
-        if (n_cpu > 0 || (sme_active && rg > 0))
+        // When sme_active && rg > 0 or prefill_pruned > 0, moe_sum() multiplies w[i]==0.0f by dx_[i],
+        // so zero dx_ to stay NaN-safe; when rg == 0, moe_sum() is skipped and dx_ is never read.
+        if (n_cpu > 0 || (sme_active && rg > 0) || prefill_pruned > 0)
 #else
-        if (n_cpu > 0)
+        if (n_cpu > 0 || prefill_pruned > 0)
 #endif
             ck(cudaMemsetAsync(dx_, 0, (size_t) rr * n_embd_ * sizeof(float), cs(st_)), "expert rows");
         if (rg > 0) Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mq_, gt, n_embd_, n_embd_, q_rows, st_);
@@ -12456,8 +12817,37 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         std::memset(h_cpu_host, 0, (size_t) n * (size_t) n_embd_ * sizeof(float));
         if (!sme_runner_) sme_runner_ = std::make_unique<SmePrefillRunner>();
         const Clock::time_point sme_t0 = Clock::now();
-        sme_runner_->run_experts(sme_jobs_.data(), (int) sme_jobs_.size(), sme_xn_host, n, n_embd_, n_ff_exp_,
-                                 limit, gelu_, situ_beta_, situ_lb_, h_cpu_host, sme_env.fp32);
+        const size_t expert_buf_need = L.gu2() + L.d_bytes;
+        const bool any_streamed = std::any_of(sme_jobs_.begin(), sme_jobs_.end(),
+                                              [](const SmeExpertJob& j) { return j.w_gate == nullptr; });
+        if (!any_streamed) {
+            sme_runner_->run_experts(sme_jobs_.data(), (int) sme_jobs_.size(), sme_xn_host, n, n_embd_, n_ff_exp_,
+                                     limit, gelu_, situ_beta_, situ_lb_, h_cpu_host, sme_env.fp32);
+        } else {
+            for (SmeExpertJob& job : sme_jobs_) {
+                if (!job.w_gate) {
+                    if (sme_expert_buf_.size() < expert_buf_need) sme_expert_buf_.resize(expert_buf_need);
+                    const size_t ue = (size_t) job.expert_id;
+                    uint8_t* const buf = sme_expert_buf_.data();
+                    bool touched_mmap = false;
+                    const auto load_mat = [&](uint8_t* dst, const uint8_t* src, size_t bytes) {
+                        if (!read_file(dst, src, bytes)) {
+                            std::memcpy(dst, src, bytes);
+                            touched_mmap = true;
+                        }
+                    };
+                    load_mat(buf, L.exp_gate + ue * L.gu_stride, L.gu_bytes);
+                    load_mat(buf + L.gu_bytes, L.exp_up + ue * L.u_stride, L.u_bytes);
+                    load_mat(buf + L.gu2(), L.exp_down + ue * L.d_bytes, L.d_bytes);
+                    if (touched_mmap) clear_host_dropped(il, ue);
+                    job.w_gate = buf;
+                    job.w_up = buf + L.gu_bytes;
+                    job.w_down = buf + L.gu2();
+                }
+                sme_runner_->run_experts(&job, 1, sme_xn_host, n, n_embd_, n_ff_exp_,
+                                         limit, gelu_, situ_beta_, situ_lb_, h_cpu_host, sme_env.fp32);
+            }
+        }
         stats_.cpu_ms += ms_since(sme_t0);
         stats_.gpu_experts += rg;
         stats_.cpu_experts += sme_cpu_rows;
@@ -12474,7 +12864,11 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     if (n_cpu == 0) {
         card();
     } else {   // the card's part on a thread of its own, and the CPU's on the workers
+#if defined(STRATA_GPU_METAL)
+        if (!stagers_) stagers_ = std::make_unique<Workers>(metal_stagers_);
+#else
         if (!stagers_) stagers_ = std::make_unique<Workers>(4);   // one thread copied slower than the bus
+#endif
         Clock::time_point done;
         Behind behind;
         const Clock::time_point start = Clock::now();
@@ -14844,6 +15238,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     } wants_logits{eval_wants_logits_, eval_wants_logits_};
     eval_wants_logits_ = want_logits;
     if (n == 1 && want_logits && try_eval_full_graph(tokens, picks)) return;
+    if (opt_.prefill_cache_bias > 0.f && n >= kStageRows) sync_prefill_bias();
     full_graph_synced_ = false;
     try {
         run(tokens, n);
@@ -15068,6 +15463,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     if (n < (n_co > 0 ? 0 : 1) || all > read_rows_)
         throw std::logic_error("read takes 1 to max_read() tokens, co-reads among them");
     lock_idle_.store(false, std::memory_order_relaxed);
+    if (opt_.prefill_cache_bias > 0.f && all >= kStageRows) sync_prefill_bias();
     if (all >= kStageRows) take_prompt((n_marks > 0 || n_co > 0 || all > rows_) ? rows_ : all);
     for (const Image& im : images_)
         if (im.at < pos_ + n && im.at + im.n > pos_)

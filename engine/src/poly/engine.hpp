@@ -196,6 +196,9 @@ struct Options {
     float skip_weight = 0;        ///< in place of tail_skip: a routed expert outside VRAM whose router weight is under
                                   ///< this share of its token's experts' weight, for every token of the call, is left
                                   ///< out (--skip-weight); 0: tail_skip decides
+    float prefill_skip_weight = -1.f; ///< opt-in prefill tail-cold pruning threshold (--prefill-skip-weight): -1 (default)
+                                      ///< inherits skip_weight when pbias is active; 0 disables prefill pruning; (0, 1)
+                                      ///< prunes cold experts at rank >= 2 on ALL batched prefills
     float gpu_skip_weight = 0.0f; ///< opt-in GPU-native pruning (--gpu-skip-weight, STRATA_GPU_SKIP_WEIGHT): drop
                                   ///< experts whose normalized routing weight rel_w < gpu_skip_weight (subject to
                                   ///< gpu_skip_min), in [0, 1); 0: off
@@ -222,6 +225,11 @@ struct Options {
                                   ///< before it picks its experts; their weights stay the router's own
                                   ///< (--cache-bias, qwen35moe and inkling2_loop, route_cached()); 0: the router's own
                                   ///< picks
+    float prefill_cache_bias = 0.f;      ///< opt-in short-increment prefill cache bias added to VRAM-resident experts
+                                         ///< when total unread prompt tokens <= prefill_cache_bias_max (--prefill-cache-bias)
+    int prefill_cache_bias_max = 256;    ///< max unread prompt tokens for prefill_cache_bias (0 = unlimited, or
+                                         ///< kPrefillBiasMinTokens..kPrefillBiasMaxTokens; --prefill-cache-bias-max)
+    bool prefill_prefetch = false;       ///< opt-in async page prefetch advisory for cold prefill experts (--prefill-prefetch)
     int expert_gpu = -1;          ///< Inkling 2: a second CUDA device (this process's number) for the routed experts
                                   ///< the first card has no room for (--expert-gpu, expert_card.hpp); -1: none
     int expert_gpu_reserve_mib = -1;   ///< VRAM that card keeps free beside them (--expert-gpu-reserve-mib); -1: 512
@@ -569,6 +577,30 @@ public:
     /// CPU's experts' under Options::ram_experts_mib and cuBLAS's pages; the pinned memory only a long prompt needs
     /// is given back.
     void trim();
+    static constexpr int kPrefillBiasMinTokens = 32;        ///< matches runtime.hpp's kStageRows
+    static constexpr int kPrefillBiasMaxTokens = 1048576;   ///< upper bound for --prefill-cache-bias-max (0 = unlimited)
+    float prefill_cache_bias() const { return opt_.prefill_cache_bias; }
+    int prefill_cache_bias_max() const { return opt_.prefill_cache_bias_max; }
+    float prefill_skip_weight() const { return opt_.prefill_skip_weight; }
+    bool prefill_prefetch() const { return opt_.prefill_prefetch; }
+
+    /// Request-level unread prompt token scope for opt-in short-increment prefill cache bias (propagates to next_).
+    void set_prefill_request_tokens(int n) {
+        prefill_request_tokens_ = n > 0 ? n : 0;
+        if (next_) next_->set_prefill_request_tokens(prefill_request_tokens_);
+    }
+    int prefill_request_tokens() const { return prefill_request_tokens_; }
+    struct PrefillScope {
+        Engine& e;
+        int prev;
+        PrefillScope(Engine& eng, int n) : e(eng), prev(eng.prefill_request_tokens()) {
+            e.set_prefill_request_tokens(n);
+        }
+        ~PrefillScope() { e.set_prefill_request_tokens(prev); }
+        PrefillScope(const PrefillScope&) = delete;
+        PrefillScope& operator=(const PrefillScope&) = delete;
+    };
+
     int cached_experts() const { return cached_ + (next_ ? next_->cached_experts() : 0); }
     /// The RAM held for the experts outside VRAM, in MiB, as load() settled Options::ram_experts_mib (-1: all of
     /// them), and those experts' GiB.
@@ -822,6 +854,15 @@ protected:
     /// picks weighed as a softmax of their own scores.
     virtual void route_cached(const Layer& L, int il, const float* scores, int32_t token, int* ids, float* w,
                               float* tmp);
+    bool prefill_bias_active(int n) const;
+    bool moe_rows_ahead(int n) const;
+    void sync_prefill_bias();
+    void route_prefill_cached(const Layer& L, int il, const float* scores, int32_t token, float bias, int* ids,
+                              float* w, float* tmp, float* biased_buf) const;
+    float effective_prefill_skip_weight(bool pbias) const noexcept;
+    int64_t prune_prefill_tail_cold(const Layer& L, int il, int n, int32_t* ids, float* w,
+                                    float threshold = -1.f) const;
+    void prefetch_expert_pages(const Layer& L, const int32_t* experts, int m) const;
     /// card_moe() has put a new set of experts in VRAM on the card (d_slots_), before the call's launches.
     virtual void slots_moved() {}
     /// A prompt batch's routing on the card: n tokens' experts and weights from their scores in rl_, n_used_ a token
@@ -1307,9 +1348,38 @@ protected:
     bool metal_host_warning_ = false;
     bool metal_small_cap_logged_ = false;
     int metal_whole_chunk_ = 0;
+    struct StageCopyItem {
+        int32_t expert = 0;
+        int32_t j = 0;
+    };
+    static bool parse_metal_stage_sort_env(const char* raw);
+    static int parse_metal_stagers_env(const char* raw);
+    void metal_stage_copy(const Layer& L, int il, const int32_t* experts, int m, uint8_t* dst, Workers& pool,
+                          std::vector<StageCopyItem>& scratch_order) const;
+    bool metal_stage_sort_ = false;
+    int metal_stagers_ = 4;
+    mutable std::vector<StageCopyItem> stage_order_;
 #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
+    struct SmePrefillEnv {
+        bool enabled = false;
+        bool auto_mode = false;
+        bool long_prefill = false;
+        float share = 0.25f;
+        int min_rows = 24;
+        bool fp32 = false;
+    };
+    static bool metal_cpu_has_sme();
+    static SmePrefillEnv parse_sme_prefill_env(const char* en, bool has_sme,
+                                               const char* sh, const char* mr, const char* f32,
+                                               const char* lng = nullptr);
+    static SmePrefillEnv read_sme_prefill_env();
+    bool sme_prefill_eligible_for(const SmePrefillEnv& cfg, int n, bool pbias, bool ahead,
+                                  int gu_type, int u_type, int d_type) const noexcept;
+    int select_sme_prefill_experts(const Layer& L, int il, const SmePrefillEnv& sme_env, int rr, int n_ahead);
     std::unique_ptr<SmePrefillRunner> sme_runner_;
     std::vector<uint8_t> on_sme_;
+    std::vector<uint8_t> sme_in_ahead_;
+    std::vector<uint8_t> sme_expert_buf_;
     std::vector<int32_t> sme_cand_, sme_experts_, sme_off_, sme_cur_, sme_tok_rows_;
     std::vector<float> sme_tok_weights_;
     std::vector<SmeExpertJob> sme_jobs_;
@@ -1818,6 +1888,9 @@ protected:
     std::vector<int> staged_tiles_;   ///< STRATA_POLY_STAGED_TILES: the rows that end a size class of staged experts
     std::vector<float> route_tmp_;   ///< route()'s scratch, a share for each host thread
     std::vector<float> bias_rl_;     ///< one token's scores or pick bias with Options::cache_bias (route_cached())
+    int prefill_request_tokens_ = 0; ///< request-level unread prompt tokens for opt-in prefill_cache_bias
+    std::vector<uint8_t> prefill_slot_mask_; ///< last uploaded L.slot residency mask for prefill_cache_bias
+    std::vector<float> prefill_bias_tmp_;    ///< per-worker scratch for route_prefill_cached()
     struct Run {
         int c, j, m, most;   ///< the rows' class, its first cached expert and how many, the most rows one has
     };

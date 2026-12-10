@@ -651,7 +651,7 @@ struct Session {
     Result generate(const std::vector<int32_t>& ids, const Pictures& pictures, int32_t pad, int64_t turn_at,
                     int64_t max_new, const Sampling& s, const std::atomic<bool>& stop, OnToken on_token,
                     OnProgress on_progress, const std::function<bool(int64_t)>* between = nullptr,
-                    bool prefill_only = false, int64_t prefix_at = -1) {
+                    bool prefill_only = false, int64_t prefix_at = -1, int64_t min_prefill_scope = 0) {
         Result r;
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
@@ -686,6 +686,10 @@ struct Session {
         const bool pictures_any = !pictures.at.empty();
         std::vector<std::pair<int64_t, uint8_t*>> due;
         std::vector<Engine::Mark> marks;
+        int64_t prefill_total = std::max<int64_t>(min_prefill_scope, std::max<int64_t>(0, n - r.resume));
+        for (const auto& c : co_read) prefill_total += c.n;
+        const int prefill_scope_n = (int) std::min<int64_t>(prefill_total, INT_MAX);
+        Engine::PrefillScope prefill_scope(engine, prefill_scope_n);
         for (int64_t i = r.resume; i < n;) {
             if (stop.load()) {
                 r.finish = "cancel";
@@ -1076,6 +1080,7 @@ struct Slot {
     std::mt19937_64 rng{std::random_device{}()};
     std::vector<int32_t> held;      // what its sequence has read: the prompt and the tokens fed since
     std::vector<float> first;       // a prompt read ahead (BCO), all of it: the logits its first token is picked from
+    int64_t yielded_unread = 0;     // original unread length before BYIELD preemption (preserves prefill bias gate)
     Clock::time_point t0;
 };
 
@@ -1432,12 +1437,14 @@ int serve(Session& ss) {
     std::printf("INFO context=%d expert_slots=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
                 "batch_slots=%d slot_cache=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu "
-                "shared_prefix_mib=%lld prefix_at=%d engine=" STRATA_VERSION "\n",
+                "shared_prefix_mib=%lld prefix_at=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
+                "engine=" STRATA_VERSION "\n",
                 engine.max_context(), engine.cached_experts(), (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 engine.reserve_mib(), (long long) engine.vram_free_mib(), (int) slots.size(),
                 !slots.empty() ? 1 : 0, !slots.empty() && engine.co_reads() ? 1 : 0, (long long) ss.kept.pinned_tokens(),
-                ss.kept.pinned_count(), (long long) ss.flags.o.auto_prefix_mib, ss.flags.o.auto_prefix_mib > 0 ? 1 : 0);
+                ss.kept.pinned_count(), (long long) ss.flags.o.auto_prefix_mib, ss.flags.o.auto_prefix_mib > 0 ? 1 : 0,
+                engine.prefill_cache_bias(), engine.prefill_cache_bias_max(), engine.prefill_prefetch() ? 1 : 0);
     std::printf("READY %d stop\n", engine.max_context());
     std::fflush(stdout);
     // READY goes to the server alone: without this line the log of an engine that waits for its first request ends
@@ -1586,7 +1593,8 @@ int serve(Session& ss) {
     // A prompt that goes on from what a slot's sequence holds, further than from what sequence 0 holds, starts
     // from a copy of that: a request that left its slot to write alone again (with guesses), or the next turn of
     // a conversation a slot answered.
-    const auto from_slot = [&](const std::vector<int32_t>& ids) {
+    const auto from_slot = [&](const std::vector<int32_t>& ids, int64_t* yielded_unread_out = nullptr,
+                               size_t* yielded_slot_out = nullptr) {
         const auto common = [&](const std::vector<int32_t>& a) {
             size_t n = 0;
             while (n < a.size() && n < ids.size() && a[n] == ids[n]) ++n;
@@ -1598,6 +1606,8 @@ int serve(Session& ss) {
             if (!h.empty() && h.size() < ids.size() && common(h) == h.size() && h.size() > most) best = b, most = h.size();
         }
         if (best == slots.size()) return;
+        if (yielded_unread_out) *yielded_unread_out = slots[best].yielded_unread;
+        if (yielded_slot_out) *yielded_slot_out = best;
         engine.bind(0);
         ss.kept.leave();
         const auto reclaim_slot = [&](size_t b) -> size_t {
@@ -2044,6 +2054,8 @@ int serve(Session& ss) {
         // (Slot::first), reads nothing: its first token is picked from what that step left
         const bool ahead = admit >= 0 && !slots[(size_t) admit].first.empty() && slots[(size_t) admit].held == ids &&
                            pictures.at.empty();
+        int64_t resumed_yielded_unread = 0;
+        size_t yielded_slot = slots.size();
         try {
             if (ahead) {
                 r.resume = n;
@@ -2056,7 +2068,13 @@ int serve(Session& ss) {
                 r.finish = ss.is_eos(first) ? "stop" : lines.stop.load() ? "cancel" : "length";
             } else {
                 engine.bind(0);
-                from_slot(ids);
+                from_slot(ids, &resumed_yielded_unread, &yielded_slot);
+                if (resumed_yielded_unread == 0 && admit >= 0 && (size_t) admit < slots.size() &&
+                    slots[(size_t) admit].yielded_unread > 0 && slots[(size_t) admit].held.size() < ids.size() &&
+                    std::equal(slots[(size_t) admit].held.begin(), slots[(size_t) admit].held.end(), ids.begin())) {
+                    resumed_yielded_unread = slots[(size_t) admit].yielded_unread;
+                    yielded_slot = (size_t) admit;
+                }
                 // The BCO prompts of idle slots go with this read when it is text and they all fit in the read with
                 // it.  A slot's sequence starts again for its prompt: what it held is gone (the server gave the slot
                 // to them).
@@ -2129,7 +2147,8 @@ int serve(Session& ss) {
                         }
                         std::fflush(stdout);
                     },
-                    (slots.empty() || req_prefill_only) ? nullptr : &between, req_prefill_only, prefix_at);
+                    (slots.empty() || req_prefill_only) ? nullptr : &between, req_prefill_only, prefix_at,
+                    resumed_yielded_unread);
                 co_ok = ss.co_done;
                 ss.co_read.clear();
                 if (ss.flags.o.auto_prefix_mib > 0 && r.gave_way < 0 && std::strcmp(r.finish, "cancel") != 0 &&
@@ -2139,10 +2158,15 @@ int serve(Session& ss) {
                 pictures.release_views();
             }
             if (r.gave_way >= 0) {
+                const int64_t orig_unread =
+                    std::max<int64_t>(resumed_yielded_unread, std::max<int64_t>(0, n - r.resume));
                 engine.copy_seq(0, gives_to + 1);
                 slots[(size_t) gives_to] = Slot{};
                 slots[(size_t) gives_to].held = ss.kept.seq();
+                slots[(size_t) gives_to].yielded_unread = orig_unread;
                 std::printf("YIELDED %d %lld\n", gives_to, (long long) r.gave_way);
+            } else if (yielded_slot < slots.size()) {
+                slots[yielded_slot].yielded_unread = 0;
             }
         } catch (const std::exception& e) {
             if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
@@ -2668,6 +2692,9 @@ void usage() {
                  "                         (STRATA_POLY_EXPERT_TILES=0: a launch a run of slots again)\n"
                  "  --skip-weight F        in place of --tail-skip: an expert outside VRAM that every token of a\n"
                  "                         window weighs under F of its experts' weight is left out (default 0 = off)\n"
+                 "  --prefill-skip-weight F opt-in prefill tail-cold pruning threshold in [0, 1) (default -1:\n"
+                 "                         inherit --skip-weight only while --prefill-cache-bias is active; 0: off;\n"
+                 "                         >0: prune cold rank >= 2 on all batched prefills)\n"
                  "  --gpu-skip-weight F    opt-in GPU-native pruning: drop experts whose normalized routing weight\n"
                  "                         is under F (subject to --gpu-skip-min; range [0, 1), default 0 = off;\n"
                  "                         STRATA_GPU_SKIP_WEIGHT=F overrides)\n"
@@ -2681,6 +2708,12 @@ void usage() {
                  "                         plus bias) get F added for each expert in VRAM before it picks, as it\n"
                  "                         comes a few at a time; the weights stay the router's own: fewer\n"
                  "                         experts on the CPU, and the answers move (default 0 = off)\n"
+                 "  --prefill-cache-bias F qwen35moe and qwen4exp: opt-in short-increment prefill cache bias in [0, 16]\n"
+                 "                         added to VRAM-resident experts when a request's total unread prompt tokens\n"
+                 "                         are <= --prefill-cache-bias-max; weights stay unbiased (default 0 = off)\n"
+                 "  --prefill-cache-bias-max N  max unread prompt tokens for --prefill-cache-bias, 0 (unlimited) or 32..1048576 (default 256)\n"
+                 "  --prefill-prefetch     opt-in async page prefetch advisory (macOS F_RDADVISE / POSIX madvise) for\n"
+                 "                         the first upcoming cold-expert staging round in prefill (default off)\n"
                  "environment: STRATA_ROUTE_TAIL_SKIP=N  in place of --tail-skip (0 turns it off)\n"
                  "environment: STRATA_FREEZE_EXPERTS=1  hold the split of the routed experts between the card\n"
                  "                         and the CPU still, so the same request gives the same greedy answer\n"
@@ -2894,6 +2927,19 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-int8") o.prompt_int8 = 1;
         else if (a == "--no-prompt-int8") o.prompt_int8 = 0;
         else if (a == "--skip-weight") o.skip_weight = (float) std::atof(val());
+        else if (a == "--prefill-skip-weight") {
+            const char* raw = val();
+            char* end = nullptr;
+            const float x = std::strtof(raw, &end);
+            if (end == raw || *end != '\0' || !std::isfinite(x) ||
+                !(x == -1.f || (x >= 0.f && x < 1.f))) {
+                std::fprintf(stderr,
+                             "strata-poly: --prefill-skip-weight %s: expected -1 (default) or a finite number in [0, 1)\n",
+                             raw);
+                return 2;
+            }
+            o.prefill_skip_weight = x;
+        }
         else if (a == "--gpu-skip-weight") {
             const char* raw = val();
             char* end = nullptr;
@@ -2927,6 +2973,30 @@ int main(int argc, char** argv) {
         else if (a == "--tail-renorm") o.tail_renorm = true;
         else if (a == "--no-tail-renorm") o.tail_renorm = false;
         else if (a == "--cache-bias") o.cache_bias = (float) std::atof(val());
+        else if (a == "--prefill-cache-bias") {
+            const char* raw = val();
+            char* end = nullptr;
+            const float x = std::strtof(raw, &end);
+            if (end == raw || *end != '\0' || !std::isfinite(x) || x < 0.f || x > 16.f) {
+                std::fprintf(stderr, "strata-poly: --prefill-cache-bias %s: expected a finite number in [0, 16]\n", raw);
+                return 2;
+            }
+            o.prefill_cache_bias = x;
+        }
+        else if (a == "--prefill-cache-bias-max") {
+            const char* raw = val();
+            char* end = nullptr;
+            const long x = std::strtol(raw, &end, 10);
+            if (end == raw || *end != '\0' ||
+                (x != 0 && (x < Engine::kPrefillBiasMinTokens || x > Engine::kPrefillBiasMaxTokens))) {
+                std::fprintf(stderr,
+                             "strata-poly: --prefill-cache-bias-max %s: expected 0 (unlimited) or an integer in %d..%d\n",
+                             raw, Engine::kPrefillBiasMinTokens, Engine::kPrefillBiasMaxTokens);
+                return 2;
+            }
+            o.prefill_cache_bias_max = (int) x;
+        }
+        else if (a == "--prefill-prefetch") o.prefill_prefetch = true;
         else if (a == "--layer-split") o.layer_split = val();
         else if (a == "--expert-gpu") o.expert_gpu = std::atoi(val());
         else if (a == "--expert-gpu-reserve-mib") o.expert_gpu_reserve_mib = std::atoi(val());
@@ -3074,7 +3144,17 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata-poly: skip weight %.3f: an expert outside VRAM that every token of a window "
                                  "weighs under %.1f%% of its experts' weight is left out (in place of --tail-skip)\n",
                          o.skip_weight, 100.0 * o.skip_weight);
-        else if (o.tail_skip > 0)
+        if (o.prefill_skip_weight >= 0.f) {
+            if (o.prefill_skip_weight > 0.f)
+                std::fprintf(stderr,
+                             "strata-poly: prefill skip weight %.3f: cold experts at rank >= 2 under %.1f%% weight "
+                             "pruned on all batched prefills%s\n",
+                             o.prefill_skip_weight, 100.0 * o.prefill_skip_weight,
+                             o.tail_renorm ? "; tail-renorm on" : "");
+            else
+                std::fprintf(stderr, "strata-poly: prefill skip weight 0: prefill tail cold pruning disabled\n");
+        }
+        if (o.tail_skip > 0)
             std::fprintf(stderr, "strata-poly: tail skip %d: an expert outside VRAM that every token of a window ranks "
                                  "at place %d or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns "
                                  "it off\n",
