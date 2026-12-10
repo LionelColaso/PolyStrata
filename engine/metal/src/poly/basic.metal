@@ -456,7 +456,7 @@ kernel void poly_expert_rows(constant ExpertArgs& a [[buffer(0)]], uint i [[thre
         if (i < uint(a.rows)) {
             const int id = a.ids[i];
             if (id < 0) a.out[i] = 0.0f;
-            else a.out[i] *= a.gate[id];
+            else if (a.gate) a.out[i] *= a.gate[id];
         }
         return;
     }
@@ -464,7 +464,7 @@ kernel void poly_expert_rows(constant ExpertArgs& a [[buffer(0)]], uint i [[thre
     if (row >= uint(a.rows)) return;
     if (a.ids && a.ids[row] < 0) return;
     const int e = a.gate || a.up ? (a.ids ? a.ids[row] : a.e[row]) : 0;
-    const float sg = a.gate ? a.gate[e] : 1.0f, su = a.up ? a.up[e] : 1.0f;
+    const float sg = (a.gate && e >= 0) ? a.gate[e] : 1.0f, su = (a.up && e >= 0) ? a.up[e] : 1.0f;
     device const float* x = a.gu + ulong(row) * 2 * a.n;
     if (!a.kind) { a.out[i] = x[col] * (col < uint(a.n) ? sg : su); return; }
     float g = x[col] * sg, u = x[a.n + col] * su, res;

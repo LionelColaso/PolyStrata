@@ -225,6 +225,13 @@ void route_rows(const float* logits, int experts, int used, int rows, int gate, 
     if (gpu_route_top < 0 || !(std::isfinite(gpu_skip_weight) && gpu_skip_weight >= 0.0f && gpu_skip_weight < 1.0f) ||
         gpu_skip_min < 1)
         throw std::invalid_argument("invalid Metal expert pruning parameters");
+    auto map_ptr = [](const void* ptr) -> const void* {
+        if (!ptr) return nullptr;
+        void* mapped = nullptr;
+        auto rc = gpu::host_device_pointer_raw(&mapped, const_cast<void*>(ptr));
+        if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
+        return mapped;
+    };
     struct Args {
         const void* logits; const void* bias; const void* escale; void* ids; void* weights; void* skip_cnt;
         int experts, used, rows, gate;
@@ -232,17 +239,18 @@ void route_rows(const float* logits, int experts, int used, int rows, int gate, 
         int norm, route_top;
         float skip_weight;
         int skip_min, tail_renorm, pad;
-    } a{logits, bias, escale, ids, weights, skip_cnt,
+    } a{map_ptr(logits), map_ptr(bias), map_ptr(escale),
+        const_cast<void*>(map_ptr(ids)), const_cast<void*>(map_ptr(weights)), const_cast<void*>(map_ptr(skip_cnt)),
         experts, used, rows, gate, in_scale, w_scale,
         norm ? 1 : 0, gpu_route_top, gpu_skip_weight, gpu_skip_min, tail_renorm ? 1 : 0, 0};
     static_assert(sizeof(Args) == 96);
-    const void* refs[6] = {logits, bias, escale, ids, weights, skip_cnt};
+    const void* refs[6] = {a.logits, a.bias, a.escale, a.ids, a.weights, a.skip_cnt};
     const gpu::metal::Access modes[6] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
                                          gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::RW};
     const size_t sizes[6] = {4ULL * size_t(experts) * size_t(rows), 4ULL * size_t(experts), 4ULL * size_t(experts),
                              4ULL * size_t(used) * size_t(rows), 4ULL * size_t(used) * size_t(rows), 8ULL};
     launch("poly_route", a, stream, {uint32_t(rows), 1, 1}, 32,
-           {refs, skip_cnt ? 6u : 5u, true, nullptr, modes, sizes});
+           {refs, a.skip_cnt ? 6u : 5u, true, nullptr, modes, sizes});
 }
 void* blas_create(void* stream) { return new void*(stream); }
 void blas_destroy(void* blas) { delete static_cast<void**>(blas); }
