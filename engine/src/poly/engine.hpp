@@ -314,7 +314,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 19;
+constexpr uint32_t kPolyEngineAbiRev = 20;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1716,6 +1716,7 @@ protected:
     int metal_bell_active_slots_ = 0;             ///< active doorbell slots in current submitted pass
     uint64_t metal_bell_base_ = 0;                ///< MTLSharedEvent base value of current pass
     bool metal_bell_ready_ = false;               ///< bells() + STRATA_POLY_BELL!=0 + all MoE layers supported
+    bool draft_bell_pending_ = false;             ///< draft_step() encoded a 1-slot Metal doorbell pass awaiting submit + bell_serve()
     std::map<void*, std::pair<int, int>> metal_bell_chunk_slots_; ///< chunk GraphExec -> [slot_begin, slot_end)
     bool metal_bell_cache_ok() const;
     int metal_bell_chunk_size() const;
