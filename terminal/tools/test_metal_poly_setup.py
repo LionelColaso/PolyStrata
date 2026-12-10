@@ -2,6 +2,7 @@
 import argparse
 import json
 import tempfile
+import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -1315,6 +1316,7 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 self.assertEqual(t['effort_position'], 'end')
                 self.assertEqual(t['reasoning_budget_tokens'], 0)
 
+    @unittest.skipIf(sys.platform == "win32", "run-qwen4.sh is a macOS Apple Silicon bash launcher")
     def test_run_qwen4_sh_reasoning_budget_default_and_override(self):
         import os
         import shutil
