@@ -41,8 +41,8 @@ namespace strata::poly {
 inline constexpr size_t kPolyMaxKernelStackBytes = 0;
 }
 #endif
-#if defined(STRATA_GPU_METAL)
 #include "strata/core/conversation_memory.hpp"
+#if defined(STRATA_GPU_METAL)
 #include "strata/gpu/metal.hpp"
 #include "../../metal/src/poly/bell_compat.hpp"
 #endif
@@ -2136,6 +2136,12 @@ constexpr size_t kMetal16GbHostReserve = size_t(1536) << 20;
 constexpr size_t kMetalSmallInitCushion = size_t(128) << 20;
 constexpr size_t kMetalGrowthMargin = size_t(512) << 20;
 constexpr size_t kMetalRefillCushion = size_t(256) << 20;
+constexpr uint64_t kMetalSwapPressureBytes = uint64_t(2) << 30;
+constexpr uint64_t kMetalSevereSwapBytes = uint64_t(4) << 30;
+constexpr uint64_t kMetalCalmSwapCeilingBytes = uint64_t(13) << 29;   // 6.5 GiB
+constexpr uint64_t kMetalCalmSwapMaxTrimBytes = uint64_t(768) << 20;
+constexpr uint64_t kMetalSwapJumpBytes = uint64_t(32) << 20;
+constexpr uint64_t kMetalSwapCreepBytes = uint64_t(128) << 20;
 }
 
 uint64_t Engine::metal_system_ram_bytes() {
@@ -2154,15 +2160,105 @@ std::optional<uint64_t> Engine::metal_small_ram_avail_from_vm(
     std::optional<uint64_t> file_backed_avail,
     uint64_t total_ram,
     uint64_t wired_bytes,
-    uint64_t reclaimable_bytes) {
+    uint64_t reclaimable_bytes,
+    uint64_t compressor_bytes,
+    uint64_t swap_used_bytes) {
     if (!file_backed_avail || total_ram == 0) return file_backed_avail;
-    // Hard OOM / external-GPU-pressure guard: if wired pages exceed 55% of RAM, stay strictly on conservative
-    // free + file-backed availability so balanced Metal backs off before hitting IOGPU OOM.
+    // Hard OOM / swap-thrash / external-GPU-pressure guard: wired alone > 55% (unpageable kernel/GPU pressure),
+    // wired + compressor > 65% (macOS routinely holds 35-55% in idle compressed pages on 16 GiB dev Macs),
+    // or swap >= 6.5 GiB (aligned with metal_small_ram_cap_for's calm-swap ceiling) falls back strictly to
+    // conservative file-backed availability; below that, `non_pinned` already deducts every wired and compressed byte.
     const uint64_t wired_limit = (total_ram / 100) * 55 + ((total_ram % 100) * 55) / 100;
-    if (wired_bytes > wired_limit) return file_backed_avail;
-    const uint64_t non_wired = total_ram > wired_bytes ? total_ram - wired_bytes : 0;
-    const uint64_t reclaim = std::min(reclaimable_bytes, non_wired);
-    return std::min(non_wired, std::max(*file_backed_avail, reclaim));
+    const uint64_t pressure_limit = (total_ram / 100) * 65 + ((total_ram % 100) * 65) / 100;
+    const uint64_t pinned_or_compressed =
+        wired_bytes > UINT64_MAX - compressor_bytes ? UINT64_MAX : wired_bytes + compressor_bytes;
+    if (wired_bytes > wired_limit || pinned_or_compressed > pressure_limit ||
+        swap_used_bytes >= kMetalCalmSwapCeilingBytes)
+        return file_backed_avail;
+    const uint64_t non_pinned = total_ram > pinned_or_compressed ? total_ram - pinned_or_compressed : 0;
+    const uint64_t reclaim = std::min(reclaimable_bytes, non_pinned);
+    return std::min(non_pinned, std::max(*file_backed_avail, reclaim));
+}
+
+size_t Engine::metal_small_ram_cap_for(uint64_t total_ram, uint64_t swap_used_bytes, bool swap_growing) noexcept {
+    if (total_ram == 0 || total_ram > kMetalSmallRamBytes) return SIZE_MAX;
+    const size_t base = size_t((total_ram / 100) * 48 + ((total_ram % 100) * 48) / 100);
+    if (swap_used_bytes < kMetalSevereSwapBytes) return base;
+    const size_t floor = size_t((total_ram / 100) * 30 + ((total_ram % 100) * 30) / 100);
+    // Calm static desktop swap in [4, 6.5) GiB (flat/falling): trim gently by up to 768 MiB so 16 GiB Macs
+    // retain ~3,900-4,100 VRAM experts (~95% decode hit) instead of slashing -2 GiB down to ~3,000 experts.
+    // Actively growing swap OR severe >= 6.5 GiB swap keeps the full aggressive 1..2 GiB trim down to 30%.
+    uint64_t trim = 0;
+    if (!swap_growing && swap_used_bytes < kMetalCalmSwapCeilingBytes) {
+        trim = std::min<uint64_t>((swap_used_bytes - kMetalSevereSwapBytes) / 2, kMetalCalmSwapMaxTrimBytes);
+    } else {
+        trim = std::min<uint64_t>(swap_used_bytes - (uint64_t(3) << 30), uint64_t(2) << 30);
+    }
+    const size_t trimmed = base > (size_t) trim ? base - (size_t) trim : 0;
+    return std::max(floor, trimmed);
+}
+
+bool Engine::metal_swap_is_growing(const MetalVmStats& vm, uint64_t prev_swap_bytes,
+                                   uint64_t low_swap_bytes) noexcept {
+    const bool has_prev = vm.valid && prev_swap_bytes != UINT64_MAX;
+    if (!has_prev || vm.swap_used_bytes < kMetalSwapPressureBytes) return false;
+    const bool jumped = vm.swap_used_bytes > prev_swap_bytes &&
+                        (vm.swap_used_bytes - prev_swap_bytes) > kMetalSwapJumpBytes;
+    const bool crept = low_swap_bytes != UINT64_MAX && vm.swap_used_bytes > low_swap_bytes &&
+                       (vm.swap_used_bytes - low_swap_bytes) > kMetalSwapCreepBytes;
+    return jumped || crept;
+}
+
+bool Engine::metal_pool_reseed_allowed(
+    bool rekeep_backed_off,
+    size_t avail_bytes,
+    size_t host_min_free_bytes,
+    uint64_t total_ram,
+    const MetalVmStats& vm,
+    uint64_t prev_swap_bytes,
+    uint64_t low_swap_bytes,
+    const char** reason_out) noexcept {
+    const auto deny = [&](const char* why) noexcept {
+        if (reason_out) *reason_out = why;
+        return false;
+    };
+    if (rekeep_backed_off) return deny("rekeep-shrunk");
+    if (host_min_free_bytes > 0 && avail_bytes > 0 && avail_bytes < host_min_free_bytes)
+        return deny("low-ram");
+    if (metal_swap_is_growing(vm, prev_swap_bytes, low_swap_bytes)) return deny("swap-growing");
+    if (vm.swap_used_bytes >= kMetalCalmSwapCeilingBytes) return deny("swap>=6.5GiB");
+    if (total_ram > 0 && vm.valid) {
+        const uint64_t wired_limit = (total_ram / 100) * 55 + ((total_ram % 100) * 55) / 100;
+        const uint64_t pressure_limit = (total_ram / 100) * 65 + ((total_ram % 100) * 65) / 100;
+        const uint64_t pinned_or_compressed =
+            vm.wired_bytes > UINT64_MAX - vm.compressor_bytes ? UINT64_MAX : vm.wired_bytes + vm.compressor_bytes;
+        if (vm.wired_bytes > wired_limit || pinned_or_compressed > pressure_limit)
+            return deny("vm-pressure");
+    }
+    if (reason_out) *reason_out = nullptr;
+    return true;
+}
+
+Engine::MetalVmStats Engine::metal_vm_stats() const {
+    MetalVmStats st{};
+#if defined(__APPLE__)
+    vm_statistics64_data_t vs{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &count) == KERN_SUCCESS) {
+        const uint64_t pg = (uint64_t) vm_page_size;
+        st.wired_bytes = (uint64_t) vs.wire_count * pg;
+        st.compressor_bytes = (uint64_t) vs.compressor_page_count * pg;
+        // Note: XNU already includes speculative_count inside free_count (<mach/vm_statistics.h>).
+        st.reclaimable_bytes = ((uint64_t) vs.free_count + vs.purgeable_count + vs.inactive_count) * pg;
+        st.valid = true;
+    }
+    struct xsw_usage xsu{};
+    size_t xsu_len = sizeof(xsu);
+    if (sysctlbyname("vm.swapusage", &xsu, &xsu_len, nullptr, 0) == 0 && xsu_len == sizeof(xsu)) {
+        st.swap_used_bytes = (uint64_t) xsu.xsu_used;
+    }
+#endif
+    return st;
 }
 
 std::optional<uint64_t> Engine::metal_host_available() const {
@@ -2173,20 +2269,11 @@ std::optional<uint64_t> Engine::metal_small_ram_host_avail() const {
     const auto file_backed = metal_host_available();
     const uint64_t total_ram = metal_host_total_bytes();
     if (!file_backed || total_ram == 0 || strata::core::memory_limit_bytes() > 0) return file_backed;
-#if defined(__APPLE__)
-    vm_statistics64_data_t vs{};
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &count) != KERN_SUCCESS)
-        return file_backed;
-    const uint64_t pg = (uint64_t) vm_page_size;
-    const uint64_t wired = (uint64_t) vs.wire_count * pg;
-    // Note: XNU already includes speculative_count inside free_count (<mach/vm_statistics.h>).
-    const uint64_t reclaimable =
-        ((uint64_t) vs.free_count + vs.purgeable_count + vs.inactive_count) * pg;
-    return metal_small_ram_avail_from_vm(file_backed, total_ram, wired, reclaimable);
-#else
-    return file_backed;
-#endif
+    const MetalVmStats vm = metal_vm_stats();
+    if (!vm.valid) return file_backed;
+    return metal_small_ram_avail_from_vm(
+        file_backed, total_ram, vm.wired_bytes, vm.reclaimable_bytes,
+        vm.compressor_bytes, vm.swap_used_bytes);
 }
 
 uint64_t Engine::metal_host_total_bytes() const {
@@ -2213,9 +2300,7 @@ size_t Engine::metal_host_reserve() const {
 }
 
 size_t Engine::metal_small_ram_cap() const {
-    const uint64_t total_ram = metal_host_total_bytes();
-    if (total_ram == 0 || total_ram > kMetalSmallRamBytes) return SIZE_MAX;
-    return size_t((total_ram / 100) * 48 + ((total_ram % 100) * 48) / 100);
+    return metal_small_ram_cap_for(metal_host_total_bytes(), metal_vm_stats().swap_used_bytes, /*swap_growing=*/false);
 }
 
 size_t Engine::metal_host_headroom() {
@@ -2307,7 +2392,14 @@ bool Engine::metal_mind_memory() {
     ck(cudaMemGetInfo(&free_b, &total_b), "balanced Metal budget");
     const size_t reserve = size_t(std::max(reserve_mib_, 256)) << 20;
     const size_t host_reserve = metal_host_reserve();
-    const size_t small_cap = metal_small_ram_cap();
+    const uint64_t total_ram = metal_host_total_bytes();
+    const MetalVmStats vm = metal_vm_stats();
+    const bool swap_growing = metal_swap_is_growing(vm, metal_swap_prev_bytes_, metal_swap_low_bytes_);
+    if (vm.valid) {
+        metal_swap_prev_bytes_ = vm.swap_used_bytes;
+        metal_swap_low_bytes_ = std::min(metal_swap_low_bytes_, vm.swap_used_bytes);
+    }
+    const size_t small_cap = metal_small_ram_cap_for(total_ram, vm.swap_used_bytes, swap_growing);
     const size_t held = metal_cache_bytes_;
     const size_t available = free_b > SIZE_MAX - held ? SIZE_MAX : free_b + held;
     size_t target = available > reserve ? available - reserve : 0;
@@ -2326,9 +2418,10 @@ bool Engine::metal_mind_memory() {
             if (!metal_small_cap_logged_) {
                 std::fprintf(stderr,
                              "strata-poly: <= 24 GiB balanced Metal budget: capping total Metal working set at "
-                             "%zu MiB (48%% of %zu MiB RAM; %zu MiB non-cache, %zu MiB max cache, %zu MiB host reserve)\n",
-                             small_cap >> 20, size_t(metal_host_total_bytes() >> 20), used_non_cache >> 20,
-                             cap_target >> 20, host_reserve >> 20);
+                             "%zu MiB (48%% of %zu MiB RAM%s; %zu MiB non-cache, %zu MiB max cache, %zu MiB host reserve)\n",
+                             small_cap >> 20, size_t(total_ram >> 20),
+                             vm.swap_used_bytes >= kMetalSevereSwapBytes ? ", swap-trimmed" : "",
+                             used_non_cache >> 20, cap_target >> 20, host_reserve >> 20);
                 metal_small_cap_logged_ = true;
             }
             target = cap_target;
@@ -2337,7 +2430,23 @@ bool Engine::metal_mind_memory() {
     if (target < held) {
         metal_growth_samples_ = 0;
         metal_resize_cache(target);
+        if (metal_cache_bytes_ != held && vm.valid) metal_swap_low_bytes_ = vm.swap_used_bytes;
         return metal_cache_bytes_ != held;
+    }
+    // Block cache growth when swap is actively growing, exceeds the 6.5 GiB calm ceiling, or wired + compressed
+    // pages exceed 65% of RAM. Flat/falling static swap in [2, 6.5) GiB (idle OS/IDE pages) is allowed to
+    // recover after 2 consecutive calm samples once swap stabilizes (capped by metal_small_ram_cap_for).
+    const uint64_t pinned_or_compressed =
+        vm.wired_bytes > UINT64_MAX - vm.compressor_bytes ? UINT64_MAX : vm.wired_bytes + vm.compressor_bytes;
+    const uint64_t growth_pressure_limit =
+        (total_ram / 100) * 65 + ((total_ram % 100) * 65) / 100;
+    const bool swap_or_comp_pressure =
+        swap_growing ||
+        vm.swap_used_bytes >= kMetalCalmSwapCeilingBytes ||
+        (total_ram > 0 && vm.valid && pinned_or_compressed > growth_pressure_limit);
+    if (swap_or_comp_pressure) {
+        metal_growth_samples_ = 0;
+        return false;
     }
     // A refill leaves its own cushion. Require a useful net increase before rereading the whole cache.
     if (all_cached() || target - held < kMetalGrowthMargin + kMetalRefillCushion ||
@@ -5248,6 +5357,31 @@ int Engine::swap_half() const { return kSwapHalf; }
 // slots.  Then, for written tokens, the experts used lately that the cache lacks start on their way, each to the
 // slot of the cached expert of its size that was used least (among equals, the one the profile ranks last).
 //
+int Engine::adaptive_swap_trade_cap(int base_cap, std::optional<uint64_t> avail_bytes,
+                                    uint64_t min_free_bytes, int in_flight) noexcept {
+    if (base_cap <= 0) return 0;
+    constexpr uint64_t kFloorMin = uint64_t(1024) << 20;
+    constexpr uint64_t kSoftMidMin = uint64_t(1792) << 20;
+    constexpr uint64_t kSoftHiMin = uint64_t(2560) << 20;
+    const uint64_t floor = std::max<uint64_t>(min_free_bytes, kFloorMin);
+    const uint64_t floor_3_2 = floor > (UINT64_MAX / 3) ? UINT64_MAX : (floor * 3) / 2;
+    const uint64_t floor_2 = floor > (UINT64_MAX / 2) ? UINT64_MAX : floor * 2;
+    const uint64_t soft_mid = std::max<uint64_t>(floor_3_2, kSoftMidMin);
+    const uint64_t soft_hi = std::max<uint64_t>(floor_2, kSoftHiMin);
+    int cap = base_cap;
+    if (!avail_bytes) {
+        cap = std::min(base_cap, 8);
+    } else if (*avail_bytes < floor) {
+        cap = 0;
+    } else if (*avail_bytes < soft_mid) {
+        cap = std::min(base_cap, 2);
+    } else if (*avail_bytes < soft_hi) {
+        cap = std::min(base_cap, 6);
+    }
+    const int active = std::max(0, in_flight);
+    return cap > active ? cap - active : 0;
+}
+
 // A prompt batch neither counts nor moves anything.  What a prompt routes to says no more about the answer than
 // the profile does, and moving the cache while the prompt was read cost 3% of the reading speed (measured).
 void Engine::follow(int written) {
@@ -5366,9 +5500,22 @@ void Engine::follow(int written) {
     // forced, 16 a window took the mirror's spares faster than arrivals gave them back, and calls fell back to the
     // host; 1 a window kept the cache from following the answer.
     if (card_far_) n_free = std::max(0, std::min(n_free, kFarTrades));
+    const int actual_free = n_free;
     // Trades take a mirror spare each for the expert that goes out (build_mirror() keeps about kSwapTrades): more
     // uploads at a time (Inkling 2's default_swaps()) only fill a read's empty slots sooner, trades stay as many.
     n_free = std::min(n_free, kSwapTrades);
+    if (opt_.swap_adaptive && n_free > 0) {
+        const Clock::time_point now = Clock::now();
+        if (!swap_avail_valid_ || (now - swap_avail_at_) >= std::chrono::milliseconds(250)) {
+            swap_avail_cached_ = strata::core::available_host_bytes();
+            swap_avail_at_ = now;
+            swap_avail_valid_ = true;
+        }
+        const int in_flight = std::max(0, n_swap_ - actual_free);
+        const int trade_budget =
+            adaptive_swap_trade_cap(kSwapTrades, swap_avail_cached_, host_min_free_bytes_, in_flight);
+        n_free = std::min(n_free, trade_budget);
+    }
     if (n_free == 0) {
         if (asked) {
             { std::lock_guard<std::mutex> l(swap_m_); }
@@ -5659,6 +5806,11 @@ void Engine::load(const Options& o) {
     // STRATA_POLY_STAGE_RING=1: --stage-ring 1
     if (const char* v = std::getenv("STRATA_POLY_STAGE_RING"); v && *v) opt_.stage_ring = v[0] != '0';
     else if (prefill_fast_enabled()) opt_.stage_ring = true;
+    // STRATA_METAL_SWAP_ADAPTIVE=1: --swap-adaptive (0 forces off)
+    if (const char* v = std::getenv("STRATA_METAL_SWAP_ADAPTIVE"); v && *v) {
+        if (std::strcmp(v, "1") == 0) opt_.swap_adaptive = true;
+        else if (std::strcmp(v, "0") == 0) opt_.swap_adaptive = false;
+    }
     // STRATA_POLY_STAGE_NEXT=1: --stage-next 1
     if (const char* v = std::getenv("STRATA_POLY_STAGE_NEXT"); v && *v) opt_.stage_next = v[0] != '0';
     else if (prefill_fast_enabled()) opt_.stage_next = true;
@@ -7970,14 +8122,34 @@ std::vector<uint8_t> Engine::ram_keep(const std::vector<float>* lately) const {
 // After a long prompt (with pool_reseed()): kept_ by the prompt's own uses, then the counts.  The pages of the
 // experts that leave it go, and those that come in are read into the working set, by the read threads.
 void Engine::rekeep() {
+    rekeep_backed_off_ = false;
     if (bounded_pinned_ || opt_.lock_experts || (opt_.ram_experts_mib >= 0 && !pool_)) return;
+#if defined(STRATA_GPU_METAL)
+    // Thread affinity: rekeep()/pool_reseed() run on the single engine thread (same thread as main.cpp's
+    // mind_vram() in Session::run() and serve()), so reading metal_swap_{prev,low}_bytes_ is race-free;
+    // never mutate them here so metal_mind_memory()'s swap-growth baseline stays untouched.
+    const uint64_t total_ram = metal_host_total_bytes();
+    const MetalVmStats vm = metal_vm_stats();
+    const size_t avail =
+        (size_t) (metal_small_ram_cap() != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available())
+            .value_or(0);
+    if (!metal_pool_reseed_allowed(/*rekeep_backed_off=*/false, avail, host_min_free_bytes_, total_ram, vm,
+                                   metal_swap_prev_bytes_, metal_swap_low_bytes_)) {
+        rekeep_backed_off_ = true;
+        shrink_host_ram();
+        return;
+    }
+#else
     if (host_min_free_bytes_ > 0) {
         const size_t avail = ram_available();
         if (avail > 0 && avail < host_min_free_bytes_) {
+            rekeep_backed_off_ = true;
             shrink_host_ram();
             return;
         }
     }
+#endif
+    if (pool_uncached_) return;   // kept_ is intentionally empty; pool_reseed() handles uncached pool refresh
     std::vector<uint8_t> was = ram_keep(&prompt_use_);
     {
         std::lock_guard<std::mutex> l(swap_m_);   // the follower looks at it (follow_loop())
@@ -8214,6 +8386,43 @@ void Engine::pool_fill() {
 // missed 4.5 experts a token, and waiting for them was the CPU's whole extra time.
 void Engine::pool_reseed() {
     prompt_rows_ = 0;
+    last_pool_reseed_fills_ = 0;
+    last_pool_reseed_bytes_ = 0;
+    const bool backed_off = rekeep_backed_off_;
+    rekeep_backed_off_ = false;
+#if defined(STRATA_GPU_METAL)
+    const uint64_t total_ram = metal_host_total_bytes();
+    const MetalVmStats vm = metal_vm_stats();
+    const size_t avail =
+        (size_t) (metal_small_ram_cap() != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available())
+            .value_or(0);
+    const char* skip_reason = nullptr;
+    const bool allowed = metal_pool_reseed_allowed(backed_off, avail, host_min_free_bytes_, total_ram, vm,
+                                                   metal_swap_prev_bytes_, metal_swap_low_bytes_, &skip_reason);
+    if (!allowed) {
+        ++pool_reseed_skips_;
+        std::fill(prompt_use_.begin(), prompt_use_.end(), 0.f);
+        std::fprintf(stderr,
+                     "strata-poly: skipping pool_reseed under host memory pressure "
+                     "(avail=%zu MiB, floor=%zu MiB, swap=%.2f GiB, reason=%s)\n",
+                     avail >> 20, (size_t) (host_min_free_bytes_ >> 20),
+                     double(vm.swap_used_bytes) / double(uint64_t(1) << 30),
+                     skip_reason ? skip_reason : "pressure");
+        return;
+    }
+#else
+    const size_t avail = ram_available();
+    const bool low_ram = host_min_free_bytes_ > 0 && avail > 0 && avail < host_min_free_bytes_;
+    if (backed_off || low_ram) {
+        ++pool_reseed_skips_;
+        std::fill(prompt_use_.begin(), prompt_use_.end(), 0.f);
+        std::fprintf(stderr,
+                     "strata-poly: skipping pool_reseed under host memory pressure "
+                     "(avail=%zu MiB, floor=%zu MiB%s)\n",
+                     avail >> 20, (size_t) (host_min_free_bytes_ >> 20), backed_off ? ", rekeep-shrunk" : "");
+        return;
+    }
+#endif
     const size_t ne = (size_t) n_expert_;
     std::vector<std::pair<float, size_t>> cands;
     for (size_t il = 0; il < layers_.size(); ++il)
@@ -8244,16 +8453,28 @@ void Engine::pool_reseed() {
         size_t x;
         PoolRead r;
     };
+    const size_t fill_budget =
+        (host_min_free_bytes_ > 0 && avail > 0)
+            ? (avail > host_min_free_bytes_ ? avail - host_min_free_bytes_ : size_t(0))
+            : SIZE_MAX;
+    size_t fill_bytes = 0;
+    size_t skipped_budget = 0;
     std::vector<Fill> fills;
     for (size_t k = 0; k < want; ++k) {
         const size_t x = cands[k].second, c = pool_size_of_[x / ne];
         if (room[c] == 0) continue;
-        --room[c];
         if (pool_of_[x] >= 0) {
+            --room[c];
             pool_prot_[(size_t) pool_of_[x]] = 1;
             continue;
         }
         if (free[c].empty()) continue;
+        const size_t slot_b = pool_sizes_[c].bytes;
+        if (slot_b > fill_budget - fill_bytes) {
+            ++skipped_budget;
+            continue;
+        }
+        --room[c];
         const size_t v = free[c].back();
         free[c].pop_back();
         if (pool_who_[v] >= 0) pool_of_[(size_t) pool_who_[v]] = -1;
@@ -8261,9 +8482,24 @@ void Engine::pool_reseed() {
         pool_of_[x] = (int32_t) v;
         pool_prot_[v] = 1;
         pool_tick_[v] = pool_ref_[v] = 0;
+        fill_bytes += slot_b;
         fills.push_back({x, {x % ne, (int32_t) v, false}});
     }
-    workers_->run((int) fills.size(), [&](int t) { pool_read(layers_[fills[(size_t) t].x / ne], fills[(size_t) t].r); });
+    last_pool_reseed_fills_ = fills.size();
+    last_pool_reseed_bytes_ = fill_bytes;
+    if (!fills.empty()) {
+        workers_->run((int) fills.size(), [&](int t) { pool_read(layers_[fills[(size_t) t].x / ne], fills[(size_t) t].r); });
+    }
+#if defined(STRATA_GPU_METAL)
+    if (!fills.empty() || skipped_budget > 0) {
+        std::fprintf(stderr,
+                     "strata-poly: pool_reseed filled %zu experts (%zu MiB%s; avail=%zu MiB, floor=%zu MiB)\n",
+                     fills.size(), fill_bytes >> 20, skipped_budget > 0 ? ", capped by RAM floor" : "",
+                     avail >> 20, (size_t) (host_min_free_bytes_ >> 20));
+    }
+#else
+    (void) skipped_budget;
+#endif
     for (const Fill& f : fills)
         if (!f.r.ok) {
             pool_of_[f.x] = -1;

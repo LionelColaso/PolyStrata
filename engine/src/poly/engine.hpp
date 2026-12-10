@@ -137,6 +137,8 @@ struct Options {
     int expert_swaps = -1;        ///< experts on their way into the cache at a time while an answer is written, each
                                   ///< to the slot of one the answer uses less; 0: the cache stays as it was loaded;
                                   ///< -1: Engine::default_swaps() (64; Inkling 2: 128 on CUDA/HIP)
+    bool swap_adaptive = false;   ///< opt-in: throttle follow() expert swap bursts by available host RAM to avoid
+                                  ///< unified-memory swap stalls (--swap-adaptive / STRATA_METAL_SWAP_ADAPTIVE=1)
     int64_t ram_experts_mib = -2; ///< the memory this process holds for the experts outside VRAM, answer or not:
                                   ///< the ones used most lately are read into it from the files; the others are left
                                   ///< to the file cache, which gives them to whatever needs the memory, and come back
@@ -1255,12 +1257,35 @@ protected:
     void settle_swaps();
     virtual void clear_arch_graphs() {}
 #if defined(STRATA_GPU_METAL)
+    struct MetalVmStats {
+        uint64_t wired_bytes = 0;
+        uint64_t compressor_bytes = 0;
+        uint64_t reclaimable_bytes = 0;
+        uint64_t swap_used_bytes = 0;
+        bool valid = false;
+    };
     static uint64_t metal_system_ram_bytes();
     static std::optional<uint64_t> metal_small_ram_avail_from_vm(
         std::optional<uint64_t> file_backed_avail,
         uint64_t total_ram,
         uint64_t wired_bytes,
-        uint64_t reclaimable_bytes);
+        uint64_t reclaimable_bytes,
+        uint64_t compressor_bytes = 0,
+        uint64_t swap_used_bytes = 0);
+    static size_t metal_small_ram_cap_for(uint64_t total_ram, uint64_t swap_used_bytes,
+                                          bool swap_growing = false) noexcept;
+    static bool metal_swap_is_growing(const MetalVmStats& vm, uint64_t prev_swap_bytes,
+                                      uint64_t low_swap_bytes) noexcept;
+    static bool metal_pool_reseed_allowed(
+        bool rekeep_backed_off,
+        size_t avail_bytes,
+        size_t host_min_free_bytes,
+        uint64_t total_ram,
+        const MetalVmStats& vm,
+        uint64_t prev_swap_bytes,
+        uint64_t low_swap_bytes,
+        const char** reason_out = nullptr) noexcept;
+    virtual MetalVmStats metal_vm_stats() const;
     virtual std::optional<uint64_t> metal_host_available() const;
     virtual std::optional<uint64_t> metal_small_ram_host_avail() const;
     virtual uint64_t metal_host_total_bytes() const;
@@ -1277,6 +1302,8 @@ protected:
     size_t metal_cache_bytes_ = 0;
     size_t metal_warm_bytes_ = 0;
     unsigned metal_growth_samples_ = 0;
+    uint64_t metal_swap_prev_bytes_ = UINT64_MAX;
+    uint64_t metal_swap_low_bytes_ = UINT64_MAX;
     bool metal_host_warning_ = false;
     bool metal_small_cap_logged_ = false;
     int metal_whole_chunk_ = 0;
@@ -1927,6 +1954,10 @@ protected:
     // first call has the slots take the experts it used most (pool_reseed()).
     std::vector<float> prompt_use_;
     int64_t prompt_rows_ = 0;
+    bool rekeep_backed_off_ = false;
+    uint64_t pool_reseed_skips_ = 0;
+    size_t last_pool_reseed_fills_ = 0;
+    size_t last_pool_reseed_bytes_ = 0;
     void pool_reseed();
     // Read ahead: moe_router() also scores the next MoE layer's router on this layer's input (on the card, copied to
     // h_ahead_ before ev_, a part of a window apiece, as ev_row_; a head recorded as a graph copies it too), and
@@ -1960,6 +1991,11 @@ protected:
     void pool_loop();
     void pool_run(const PoolJob& job);
     bool pool_help();
+    static int adaptive_swap_trade_cap(int base_cap, std::optional<uint64_t> avail_bytes,
+                                       uint64_t min_free_bytes, int in_flight) noexcept;
+    std::optional<uint64_t> swap_avail_cached_;
+    std::chrono::steady_clock::time_point swap_avail_at_{};
+    bool swap_avail_valid_ = false;
     std::mutex swap_m_;
     std::condition_variable swap_cv_;
     bool swap_quit_ = false;
