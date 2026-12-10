@@ -65,6 +65,19 @@ struct KvFull : std::runtime_error {
 /// + per-16 UE4M3 scales, 576 B/cell, SM80+ CUDA).
 enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4, kFp8 = 5, kNvfp4 = 6 };
 
+inline const char* kv_fmt_name(KvFmt fmt) noexcept {
+    switch (fmt) {
+        case KvFmt::kFp16: return "fp16";
+        case KvFmt::kQ8_0: return "q8_0";
+        case KvFmt::kQ4_0: return "q4_0";
+        case KvFmt::kFp8: return "fp8";
+        case KvFmt::kInt8: return "int8";
+        case KvFmt::kInt8K: return "int8k";
+        case KvFmt::kNvfp4: return "nvfp4";
+        default: return "fp16";
+    }
+}
+
 struct Options {
 #if defined(STRATA_GPU_METAL)
     bool metal_optimize = true;
@@ -287,7 +300,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 15;
+constexpr uint32_t kPolyEngineAbiRev = 16;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -578,7 +591,7 @@ public:
     /// and proactively shrinks releasable host buffers (h_marks_, h_res_, unlocked kept_ / cold mmap pages, images).
     void set_host_min_free_bytes(uint64_t bytes);
     void note_host_ram_ok();
-    size_t shrink_host_ram();
+    size_t shrink_host_ram(size_t target_bytes = SIZE_MAX);
 
     /// Options::batch + 1 sequences, each with its own position, recurrent state, attention rows and pictures.  One
     /// is bound at a time, and every call above but step() is the bound one's.  bind(s) leaves the bound one as it
@@ -830,7 +843,8 @@ protected:
         (void) n;
         return true;
     }
-    bool whole_rec_ = false;   ///< a call's whole pass is being recorded (head, experts and tail of every layer)
+    bool whole_rec_ = false;         ///< a call's whole pass is being recorded (head, experts and tail of every layer)
+    bool whole_chunk_end_ = false;   ///< last layer run of a split whole-pass chunk (blocks cross-layer fusion)
     /// The scores of a layer's router for n tokens, into rl_.  The engine's own: the router's matrix times the
     /// experts' input (xn_).
     virtual void router_scores(const Layer& L, int n);
@@ -1173,7 +1187,18 @@ protected:
     void settle_swaps();
     virtual void clear_arch_graphs() {}
 #if defined(STRATA_GPU_METAL)
+    static uint64_t metal_system_ram_bytes();
+    static std::optional<uint64_t> metal_small_ram_avail_from_vm(
+        std::optional<uint64_t> file_backed_avail,
+        uint64_t total_ram,
+        uint64_t wired_bytes,
+        uint64_t reclaimable_bytes);
     virtual std::optional<uint64_t> metal_host_available() const;
+    virtual std::optional<uint64_t> metal_small_ram_host_avail() const;
+    virtual uint64_t metal_host_total_bytes() const;
+    virtual size_t metal_current_allocated_bytes() const;
+    size_t metal_host_reserve() const;
+    size_t metal_small_ram_cap() const;
     size_t metal_host_headroom();
     void metal_invalidate_graphs();
     void metal_sync_memory();
@@ -1185,6 +1210,8 @@ protected:
     size_t metal_warm_bytes_ = 0;
     unsigned metal_growth_samples_ = 0;
     bool metal_host_warning_ = false;
+    bool metal_small_cap_logged_ = false;
+    int metal_whole_chunk_ = 0;
 #endif
 
     Options opt_;
@@ -1511,6 +1538,15 @@ protected:
     size_t marks_wanted_ = 0;         ///< the most checkpoints after the first that a read has had
     bool in_read_ = false;            ///< true while Engine::read() / read_groups() holds staged mark pointers
     bool host_pages_dropped_ = false; ///< latch preventing repeated drop_pages() spam when kept_ is empty
+    std::vector<uint8_t> host_dropped_; ///< per (layer, expert): pages dropped by gradual shrink_host_ram()
+    void clear_host_dropped(int il, size_t e) {
+        if (il < 0 || e >= (size_t) n_expert_ || host_dropped_.empty()) return;
+        const size_t x = (size_t) il * (size_t) n_expert_ + e;
+        if (x < host_dropped_.size() && host_dropped_[x]) {
+            host_dropped_[x] = 0;
+            host_pages_dropped_ = false;
+        }
+    }
     uint64_t host_min_free_bytes_ = uint64_t(2560) << 20;   ///< target free host RAM headroom for F2 shrink / mark_buffers
     void state_out(const uint8_t* from, uint8_t* to);
     std::vector<uint8_t*> stage_marks(const Mark* marks, int n_marks);

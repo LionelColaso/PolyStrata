@@ -11,6 +11,9 @@
 #else
 #include "strata/kernels/iq_kernels.hpp"
 #endif
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 
 #include <cuda.h>
 
@@ -30,6 +33,21 @@
 
 namespace strata::poly {
 namespace {
+
+#if defined(STRATA_GPU_METAL)
+static bool is_metal_small_ram() {
+#if defined(__APPLE__)
+    static const bool small = []() {
+        uint64_t mem = 0;
+        size_t sz = sizeof(mem);
+        return sysctlbyname("hw.memsize", &mem, &sz, nullptr, 0) == 0 && mem > 0 && mem <= (uint64_t(20) << 30);
+    }();
+    return small;
+#else
+    return false;
+#endif
+}
+#endif
 
 constexpr size_t kScoreFloats = size_t(16) << 20;   // the attention's scores of the tokens it takes at a time
 const char* const kCtrlName[] = {"q", "k", "v", "ffn"};
@@ -1030,12 +1048,13 @@ void Inkling2::ds_load2() {
         // token (or shortlist) once for all the block's rows, then the best rows are scored exactly
         // (ds2_screen_topk()).  STRATA_DS2_SCREEN=0 turns it off, =1 forces it on.
         const char* env = std::getenv("STRATA_DS2_SCREEN");
+        const bool env_set = env && *env;
 #if defined(STRATA_GPU_METAL)
-        const bool def_on = true;
+        const bool def_on = !is_metal_small_ram() || ds2_short_n_ > 0;
 #else
         const bool def_on = every_expert_fits() || ds2_short_n_ > 0;
 #endif
-        const bool want = env ? env[0] != '0' : def_on;
+        const bool want = env_set ? env[0] != '0' : def_on;
         const bool head_ok = output_.type == 8u || output_.type == 12u || output_.type == 13u;
         ds2_screen_ = want && head_ok && n_embd_ == 2304;
         if (ds2_screen_) {
@@ -1052,6 +1071,9 @@ void Inkling2::ds_load_single_sync() {
     if (!ds2_) return;   // single-sync GPU accept+propose targets DFlash2's stateless selector
     const char* env = std::getenv("STRATA_SINGLE_SYNC");
     if (env && env[0] == '0') return;
+#if defined(STRATA_GPU_METAL)
+    if ((!env || !*env) && is_metal_small_ram()) return;
+#endif
     if (next_ || !tok_embd_ || tok_row_ == 0) return;
     const bool type_ok = tok_type_ == kTypeF32 || tok_type_ == 1u || tok_type_ == kTypeBF16 ||
                          tok_type_ == 8u || tok_type_ == 12u || tok_type_ == 13u;
@@ -3512,6 +3534,7 @@ void Inkling2::tail_rows(int il, int n) {
 #if defined(STRATA_GPU_METAL)
         const bool loop_restart = il == core_end_ - 1 && pass_ + 1 < n_pass_;
         const bool cd_block_fuse = loopcd_hidden_ != 0.f && il == core_end_ - 1;
+        const bool graph_split = whole_chunk_end_;
         const int next_il = il + 1;
         if (n > 1) {
             if (rows_of_) {
@@ -3525,7 +3548,8 @@ void Inkling2::tail_rows(int il, int n) {
                 }
                 return;
             }
-            if (n <= kConvFew && whole_rec_ && !rows_of_ && !loop_restart && !cd_block_fuse && next_il < hi_ && n_embd_ <= 4096) {
+            if (n <= kConvFew && whole_rec_ && !rows_of_ && !loop_restart && !cd_block_fuse && !graph_split &&
+                next_il < hi_ && n_embd_ <= 4096) {
                 const Block& NB = blocks_[(size_t) next_il];
                 const int next_pass = next_il >= core_start_ && next_il < core_end_ ? pass_ : 0;
                 const bool next_looped = next_pass > 0;
@@ -3542,7 +3566,7 @@ void Inkling2::tail_rows(int il, int n) {
                 attn_mixed_pass_ = next_pass;
                 return;
             }
-            if (pending_aconv_.x) {
+            if (pending_aconv_.x || pending_fconv_.x) {
                 gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_));
                 flush_pending_convs();
                 ink_moe_conv_add_rows(d_, d_wts_, moe_left_scale_, d_ids_, n_used_, fo_, past_f(S),
@@ -3555,7 +3579,7 @@ void Inkling2::tail_rows(int il, int n) {
                                   snap_of(past_f(S)), rec_n_, snap_bits_);
             return;
         }
-        if (whole_rec_ && !loop_restart && !cd_block_fuse && next_il < hi_ && n_embd_ <= 4096) {
+        if (whole_rec_ && !loop_restart && !cd_block_fuse && !graph_split && next_il < hi_ && n_embd_ <= 4096) {
             const Block& NB = blocks_[(size_t) next_il];
             const int next_pass = next_il >= core_start_ && next_il < core_end_ ? pass_ : 0;
             const bool next_looped = next_pass > 0;
