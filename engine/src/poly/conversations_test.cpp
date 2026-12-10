@@ -1770,6 +1770,7 @@ void conv_disk_spill_and_restore_cases() {
         size_t init_b2 = 0;
         uint64_t base2 = 0;
         o2.available = [&]() -> std::optional<uint64_t> {
+            if (!kept2) return std::nullopt;
             // Live free RAM does NOT rise while blobs are still pinned in async writer!
             const size_t still_held = kept2->parked_bytes() + w2->pending_bytes();
             const size_t freed = init_b2 > still_held ? (init_b2 - still_held) : 0;
