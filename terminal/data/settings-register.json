@@ -12705,6 +12705,105 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GPU_ROUTE_TOP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 5288,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in (--gpu-route-top, default 0 = off; Metal only): cap kept routed experts to top N in poly_route and host moe()/moe_defer().",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GPU_SKIP_MIN",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 5295,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "2",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in (--gpu-skip-min, default 2, >= 1; Metal only): minimum routed experts kept per token when STRATA_GPU_SKIP_WEIGHT > 0.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GPU_SKIP_WEIGHT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 5281,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in (--gpu-skip-weight, default 0 = off, range [0, 1); Metal only): drop routed experts whose normalized routing weight is below F (subject to STRATA_GPU_SKIP_MIN).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GRAPH_PRIO",
    "backends": [
     "cuda"
@@ -22381,7 +22480,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 2123,
+     "line": 2135,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -24320,7 +24419,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5331,
+     "line": 5405,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -34874,6 +34973,42 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PLE_CACHE_ROWS",
+   "backends": [
+    "cuda-hip",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 397,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1048576",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/models/qwen4.md:80"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Qwen4 PleReader bounded row cache capacity in rows when --ple-direct is enabled (default 1048576, 0 disables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PLE_CHECK",
    "backends": [
     "cuda-hip"
@@ -36770,6 +36905,138 @@
    "status": "research",
    "owner": "",
    "note": "test only: Inkling 2, every Nth layer recording (CUDA graph) fails as one the card has no VRAM for, so that call runs unrecorded. Like STRATA_POLY_STEP_RECORD_FAIL, which does it for batch-slot step recordings.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_SME_FP32",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 10668,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "metal/poly",
+   "note": "Force FP32 cblas_sgemm fallback instead of Accelerate BNNS FP16->FP32 SME2 matmul during opt-in SME prefill.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_SME_MIN_ROWS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 10666,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "24",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Minimum token rows per expert to offload to CPU SME2 during opt-in concurrent MoE prefill (default 24).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_SME_PREFILL",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 10648,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple Silicon CPU SME2 (Accelerate BNNS) concurrent MoE prefill (=1 enables at default 0.25 share, =0 forces off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_SME_SHARE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 10650,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Fraction of MoE prefill expert rows (0..1) routed to Apple Silicon CPU SME2 concurrently with Metal GPU (default 0 = off).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -43833,12 +44100,13 @@
   {
    "name": "STRATA_QWEN4_PLE_AHEAD",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "metal"
    ],
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 383,
+     "line": 415,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -43852,8 +44120,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/models/qwen4.md:85",
-    "docs/models/qwen4.md:86"
+    "docs/models/qwen4.md:86",
+    "docs/models/qwen4.md:87"
    ],
    "first_commit": "e93b02a88d",
    "first_date": "2026-12-07",
@@ -43862,7 +44130,7 @@
    "last_date": "2026-12-07",
    "status": "rollback",
    "owner": "poly",
-   "note": "Qwen4 (qwen4exp) with the opt-in Direct PLE reader (--ple-direct; not Metal): rows are asked for before they are needed and land in the reader's row cache, where prepare_ple() then finds them. In decode, draft_step() asks for each verify-window token's rows while the MTP block drafts the guesses after it (ple_read_ahead()); in a prompt read, read_begins() asks for the prompt's rows in chunks of 1,024 tokens, up to 4,096 ahead of the call being read, while the first layers run. The same rows and sums. On with --ple-direct; =0 reads each step's rows when it starts, as before (engine/src/poly/qwen4.cpp)",
+   "note": "Qwen4 (qwen4exp) with the opt-in Direct PLE reader (--ple-direct): rows are asked for before they are needed and land in the reader's row cache, where prepare_ple() then finds them. In decode, draft_step() asks for each verify-window token's rows while the MTP block drafts the guesses after it (ple_read_ahead()); in a prompt read, read_begins() asks for the prompt's rows in chunks of 1,024 tokens, up to 4,096 ahead of the call being read, while the first layers run. The same rows and sums. On with --ple-direct on Linux/macOS (opt-in on Windows); =0 reads each step's rows when it starts, as before (engine/src/poly/qwen4.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -52096,6 +52364,40 @@
    "status": "research",
    "owner": "sycl",
    "note": "Opt-in (=1), off by default, and compiled only in builds that define the macro of the same name: the TLA attention kernel for batch 32 with a 2,051 cap (sycl/src/prefill/prefill.cpp:3638). Read from the code only; the integration lane measured nothing on it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_TAIL_RENORM",
+   "backends": [
+    "cuda-hip",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 5302,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in (--tail-renorm, default off): renormalize remaining kept experts' weights after pruning to preserve original routing energy (Metal poly_route and host moe()/moe_defer()).",
    "retire_after": "",
    "retired_in": ""
   },

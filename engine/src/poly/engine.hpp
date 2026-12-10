@@ -16,6 +16,9 @@
 
 #include "cpu_experts.hpp"
 #include "host_res_alloc.hpp"
+#if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
+#include "cpu_experts_sme.hpp"
+#endif
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
 
@@ -158,9 +161,9 @@ struct Options {
     float basinkv_beta = 0.10f;   ///< BasinKV SphereIndex subspace radius weight beta >= 0 (--basinkv-beta)
     bool basinkv_qsa = false;     ///< BasinKV block selection from the model's own QSA indexer instead of Quest/Sphere
                                   ///< (--basinkv-qsa, qwen4exp); keeps the learned indexer resident and scores blocks with it
-    bool ple_direct = false;      ///< --ple-direct (opt-in, not Metal): a qwen4exp PLE n-gram table read row by row from
-                                  ///< disk through the Direct row reader (the Flash Next engine's own); by default the
-                                  ///< table is mapped on host, as before
+    bool ple_direct = false;      ///< --ple-direct (opt-in): a qwen4exp PLE n-gram table read row by row from
+                                  ///< disk through the Direct row reader (the Flash Next engine's own, F_NOCACHE
+                                  ///< on macOS); by default the table is mapped on host, as before
     std::string ple_gguf;         ///< --ple-gguf PATH (opt-in, qwen4exp): take per_layer_token_embd.weight from this
                                   ///< GGUF instead of the model's shards (format and width read from the file)
     bool freeze_experts = false;  ///< the experts' split held still for the whole run, as STRATA_FREEZE_EXPERTS=1
@@ -191,8 +194,19 @@ struct Options {
     float skip_weight = 0;        ///< in place of tail_skip: a routed expert outside VRAM whose router weight is under
                                   ///< this share of its token's experts' weight, for every token of the call, is left
                                   ///< out (--skip-weight); 0: tail_skip decides
+    float gpu_skip_weight = 0.0f; ///< opt-in GPU-native pruning (--gpu-skip-weight, STRATA_GPU_SKIP_WEIGHT): drop
+                                  ///< experts whose normalized routing weight rel_w < gpu_skip_weight (subject to
+                                  ///< gpu_skip_min), in [0, 1); 0: off
+    int gpu_route_top = 0;        ///< opt-in GPU-native pruning (--gpu-route-top, STRATA_GPU_ROUTE_TOP): cap kept
+                                  ///< experts to top N in poly_route (0: off)
+    int gpu_skip_min = 2;         ///< minimum experts always kept per token when gpu_skip_weight > 0 (--gpu-skip-min,
+                                  ///< STRATA_GPU_SKIP_MIN; >= 1, default 2)
+    bool tail_renorm = false;     ///< opt-in weight renormalization (--tail-renorm, STRATA_TAIL_RENORM=1): renormalize
+                                  ///< remaining kept experts' weights after pruning to preserve original routing energy
     std::string attn_requant;     ///< Inkling 2: its attention's six matrices quantized again to this type at load
                                   ///< (q4_0, q5_0, q5_k, q6_k or iq4_nl; --attn-requant); empty: the file's types
+    std::string dense_requant;    ///< Qwen4: opt-in load-time dense weight requantization (q4_k, q4_0, q5_0, q5_k or
+                                  ///< iq4_nl, with optional +head suffix; --dense-requant); empty: the file's types
     bool loop_bf16 = false;       ///< Inkling 2: its loop controllers' matrices in BF16, not the file's F32 (--loop-bf16)
     float loopcd_hidden = 0.f;    ///< Inkling 2 & Looped Qwen4: optional LoopCD-Hidden extrapolation weight at loop exit, 0..1 (0 = off)
     bool loopcd_set = false;      ///< true when --loopcd-hidden was explicitly supplied (lets 0 override adapter default)
@@ -300,7 +314,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 16;
+constexpr uint32_t kPolyEngineAbiRev = 17;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -804,6 +818,14 @@ protected:
         (void) il, (void) n, (void) ids, (void) w;
         return false;
     }
+    /// Per-expert post-routing scale applied inside route() (e.g. Gemma 4 escale), or null when none.
+    /// Used by host pruning/renormalization in moe()/moe_defer() to evaluate relative weights and
+    /// tail renormalization on pre-scale probabilities, matching GPU poly_route().
+    virtual const float* expert_route_scale(int il) const { (void) il; return nullptr; }
+    /// Helper for route_card() overrides: forwards to route_rows(), passing GPU pruning options and telemetry only
+    /// during moe_card() decode/verify when opt-in pruning is enabled.
+    void route_rows_card(int n, int gate, float in_scale, const float* bias, const float* escale,
+                         bool norm, float w_scale, int32_t* ids, float* w);
     /// The shared expert, into fo_.  It runs on the GPU while the host routes.
     virtual void moe_shared(const Layer& L, int il, int n) = 0;
     /// False: run() launches moe_shared() as it is where it replays a layer's other launches (Layer::shared stays
@@ -937,15 +959,43 @@ protected:
     /// and on that card, the ones of its call of n tokens from row `from` of what the card before handed on.
     void carry_out(float* h, int n);
     void carry_in(int64_t from, int n);
-    /// kGuessMat: quantized again to guess_type_ (Q4_0, Q5_0 or IQ4_NL), for a matrix only guesses are made with: a
-    /// guess is checked, so a less exact one costs a wrong guess now and then and no token.  (Inkling 2 reads its
-    /// attention's matrices so with --attn-requant: inkling2.cpp.)
+    /// kGuessMat: quantized again to guess_type_ (Q4_0, Q5_0, Q4_K, Q5_K, Q6_K or IQ4_NL), for a matrix only guesses
+    /// are made with (or opt-in --attn-requant / --dense-requant).  Never upsizes a tensor that is already the same
+    /// size or smaller.
     /// kExactBF16: an F32 tensor all of whose values are BF16 ones (exact_bf16()) goes to VRAM as BF16, the same
     /// values in half the bytes; any other as kAnyMat.
     enum Want { kF32, kFloatMat, kAnyMat, kGuessMat, kExactBF16 };
+    /// Upload preference for MoE shared expert projections (load_moe()) and LM head (load()).
+    virtual Want shexp_want() const { return kAnyMat; }
+    virtual Want head_want() const { return kAnyMat; }
+    /// Parse a --dense-requant spec ("q4_k", "q4_0", "q5_0", "q5_k", "iq4_nl", with optional "+head" suffix,
+    /// case-insensitive).  Returns false on invalid syntax.
+    static bool parse_dense_requant(const std::string& spec, uint32_t& type_out, bool& head_out) {
+        std::string s = spec;
+        for (char& c : s)
+            if (c >= 'A' && c <= 'Z') c = (char) (c - 'A' + 'a');
+        head_out = false;
+        if (s.size() > 5 && s.compare(s.size() - 5, 5, "+head") == 0) {
+            head_out = true;
+            s.resize(s.size() - 5);
+        }
+        if (s == "q4_0") type_out = 2;
+        else if (s == "q5_0") type_out = 6;
+        else if (s == "q4_k") type_out = 12;
+        else if (s == "q5_k") type_out = 13;
+        else if (s == "iq4_nl") type_out = 20;
+        else {
+            type_out = 0;
+            head_out = false;
+            return false;
+        }
+        return true;
+    }
     /// The tensor is F32 and every value of it is a BF16 one (its low 16 bits are zero).
     bool exact_bf16(const TensorInfo* t) const;
     uint32_t guess_type_ = 2;   ///< kTypeQ4_0
+    int requant_tensors_ = 0;
+    size_t requant_saved_bytes_ = 0;
     Dev upload(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out, Want want,
                float (*fix)(float) = nullptr);
     Dev upload_as(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out, Want want,
@@ -1212,6 +1262,13 @@ protected:
     bool metal_host_warning_ = false;
     bool metal_small_cap_logged_ = false;
     int metal_whole_chunk_ = 0;
+#if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
+    std::unique_ptr<SmePrefillRunner> sme_runner_;
+    std::vector<uint8_t> on_sme_;
+    std::vector<int32_t> sme_cand_, sme_experts_, sme_off_, sme_cur_, sme_tok_rows_;
+    std::vector<float> sme_tok_weights_;
+    std::vector<SmeExpertJob> sme_jobs_;
+#endif
 #endif
 
     Options opt_;
@@ -1582,6 +1639,8 @@ protected:
     int32_t *d_ex_ = nullptr, *h_ex_ = nullptr;   ///< a prompt batch's rows' experts (ExpertScales), in VRAM and pinned
     int32_t* d_ids_ = nullptr;                    ///< a batch's experts and weights when it routes on the card
     float* d_wts_ = nullptr;
+    uint32_t* d_skip_cnt_ = nullptr;              ///< GPU pruning telemetry [skipped, total] (allocated only when active)
+    bool route_card_prune_ = false;               ///< true only around route_card() inside moe_card() on Metal
     void* d_grp_ = nullptr;                       ///< GPU expert dedup table for multi-token moe_card()
     int32_t* h_ids_ = nullptr;                    ///< pinned: the experts, back from the card
     float* h_wts_ = nullptr;                      ///< pinned: their weights, for step()'s and window()'s rows (bells())

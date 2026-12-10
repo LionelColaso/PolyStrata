@@ -6,6 +6,7 @@
 #include "ggml.h"
 #include "strata/gpu/metal.hpp"
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <tuple>
 namespace k=strata::kernels;
@@ -400,6 +401,89 @@ int main(){
                 std::snprintf(glbl, sizeof(glbl), "native_mmvq_ids_group %s every=%d", ggml_type_name(gt), every);
                 bad += compare(gy_grp.read(size_t(gcount) * gno), gy_ung.read(size_t(gcount) * gno), glbl, 1e-4f);
             }
+        }
+
+        // Pruned grouped MoE safety: mixed duplicates + -1 pruned slots AND all-pruned (-1) table
+        // must never OOB in poly_mmvq_ids_group / poly_mul_*_k1g / poly_mul_*_k1 / poly_mul, and must
+        // leave pruned output rows untouched while kept rows match unpruned reference.
+        std::vector<int32_t> pids = {
+            0, -1,  0,  2,  0,  3,  0, -1,
+            0,  2,  0,  1,  0,  4,  0,  5,
+            0, -1,  2, -1,  3,  5, -1,  3,
+           -1,  1,  3, -1,  1,  3,  5, -1,
+        };
+        std::vector<int32_t> all_pruned(gcount, -1);
+        Buffer dpids(gcount * 4), dallp(gcount * 4), dgrp_p(k::kMmvqIdsGroupBytes), dgrp_all(k::kMmvqIdsGroupBytes);
+        dpids.put(pids.data(), gcount * 4);
+        dallp.put(all_pruned.data(), gcount * 4);
+        k::native_mmvq_ids_group(dpids.as<int32_t>(), gcount, dgrp_p.ptr, stream);
+        k::native_mmvq_ids_group(dallp.as<int32_t>(), gcount, dgrp_all.ptr, stream);
+
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        std::vector<float> nan_y(size_t(gcount) * gno, qnan);
+        for (int gtype : {12, 40}) {  // q4_K & nvfp4 (covers _k1g, _k1, and plain poly_mul)
+            auto gt = ggml_type(gtype);
+            ggml_quantize_init(gt);
+            const size_t ebytes = k::native_mmvq_weight_bytes(gtype, gni, gno);
+            std::vector<uint8_t> gpacked(ebytes * n_exp);
+            ggml_quantize_chunk(gt, gwf.data(), gpacked.data(), 0, n_exp * gno, gni, gimp.data());
+            Buffer dgw(gpacked.size());
+            dgw.put(gpacked.data(), gpacked.size());
+            std::vector<const void*> gtab(n_exp);
+            for (int e = 0; e < n_exp; ++e) gtab[e] = static_cast<uint8_t*>(dgw.ptr) + size_t(e) * ebytes;
+            Buffer dgtab(n_exp * sizeof(void*));
+            dgtab.put(gtab.data(), n_exp * sizeof(void*));
+            ck(g::metal::register_indirect(dgtab.ptr, gtab.data(), gtab.size()));
+
+            Buffer gy_ref(size_t(gcount) * gno * 4);
+            k::MmvqIds a_ref{dgtab.as<const void*>(), dgids.as<int32_t>(), 0, gqx.ptr,
+                             k::native_q8_1_bytes(gni), 8, gy_ref.as(), gno};
+            k::native_mmvq_ids(gtype, a_ref, gcount, gni, gno, stream);
+            ck(g::stream_synchronize(stream));
+            auto ref_v = gy_ref.read(size_t(gcount) * gno);
+
+            for (bool opt_mode : {true, false}) {
+                g::metal::set_optimize(opt_mode);
+                Buffer gy_u(nan_y), gy_g(nan_y), gy_a(nan_y);
+                k::MmvqIds a_u{dgtab.as<const void*>(), dpids.as<int32_t>(), 0, gqx.ptr,
+                               k::native_q8_1_bytes(gni), 8, gy_u.as(), gno};
+                k::MmvqIds a_g = a_u;
+                a_g.y = gy_g.as();
+                a_g.group_buf = dgrp_p.ptr;
+                a_g.group_ready = true;
+                k::MmvqIds a_all = a_g;
+                a_all.ids = dallp.as<int32_t>();
+                a_all.y = gy_a.as();
+                a_all.group_buf = dgrp_all.ptr;
+
+                k::native_mmvq_ids(gtype, a_u, gcount, gni, gno, stream);
+                k::native_mmvq_ids(gtype, a_g, gcount, gni, gno, stream);
+                k::native_mmvq_ids(gtype, a_all, gcount, gni, gno, stream);
+                ck(g::stream_synchronize(stream));
+
+                auto got_u = gy_u.read(size_t(gcount) * gno);
+                auto got_g = gy_g.read(size_t(gcount) * gno);
+                auto got_a = gy_a.read(size_t(gcount) * gno);
+                int pbad = 0;
+                for (int r = 0; r < gcount; ++r) {
+                    for (int c = 0; c < gno; ++c) {
+                        const size_t idx = size_t(r) * gno + c;
+                        if (pids[r] >= 0) {
+                            if (!std::isfinite(got_u[idx]) || std::abs(got_u[idx] - ref_v[idx]) > 1e-4f * (1 + std::abs(ref_v[idx]))) ++pbad;
+                            if (!std::isfinite(got_g[idx]) || std::abs(got_g[idx] - ref_v[idx]) > 1e-4f * (1 + std::abs(ref_v[idx]))) ++pbad;
+                        } else {
+                            if (!std::isnan(got_u[idx]) || !std::isnan(got_g[idx])) ++pbad;
+                        }
+                        if (!std::isnan(got_a[idx])) ++pbad;
+                    }
+                }
+                if (pbad) {
+                    std::printf("FAIL pruned native_mmvq_ids_group %s opt=%d: %d mismatches\n",
+                                ggml_type_name(gt), opt_mode ? 1 : 0, pbad);
+                    bad += pbad;
+                }
+            }
+            g::metal::set_optimize(true);
         }
         (void) n_tok;
     }
@@ -821,6 +905,144 @@ int main(){
                         bad += compare(dy.read(ref.size()), ref, lbl, 1e-3f);
                     }
                 }
+            }
+        }
+    }
+
+    // Fused routed-expert gate_up + SwiGLU + Q8_1 (poly_mul_*_k1_gu_swiglu_q8 & _k1g_gu_swiglu_q8)
+    // across Q4_K, IQ2_XS, IQ3_XXS, IQ2_S, NVFP4, including ungrouped, grouped (group size > 8), and id == -1 zeroing.
+    {
+        g::metal::set_optimize(true);
+        const int fni = 512, fnf = 256, n_exp = 6, fcount = 32;
+        auto fwf = values(size_t(n_exp) * (2 * fnf) * fni, 0.5f);
+        auto fx = values(size_t(fcount) * fni, 0.7f);
+        std::vector<float> fimp(fni, 1.f);
+        Buffer dfx(fx), fqx(k::native_q8_1_bytes(fni, fcount));
+        k::native_quantize_q8_1(dfx.as(), fqx.ptr, fni, fcount, stream);
+        ck(g::stream_synchronize(stream));
+
+        // Expert 0 appears 9 times (> 8 chunk!), expert 2 appears 3 times, expert 4 appears 1 time, and -1 appears 3 times!
+        std::vector<int32_t> fids = {
+            0, -1, 0, 2, 0, 3, 0, 5,
+            0, 2, 0, 1, 0, 4, 0, 5,
+            0, 3, 2, -1, 3, 5, 1, 3,
+            5, 1, 3, 5, 1, -1, 5, 1,
+        };
+        // Non-negative copy for unfused reference (we zero -1 rows in reference explicitly)
+        std::vector<int32_t> fids_ref = fids;
+        for (int32_t& id : fids_ref) if (id < 0) id = 0;
+
+        std::vector<int32_t> fids_all_pruned(fcount, -1);
+        Buffer dfids(fcount * 4), dfids_ref(fcount * 4), dfids_all(fcount * 4),
+            dfgrp(k::kMmvqIdsGroupBytes), dfgrp_all(k::kMmvqIdsGroupBytes);
+        dfids.put(fids.data(), fcount * 4);
+        dfids_ref.put(fids_ref.data(), fcount * 4);
+        dfids_all.put(fids_all_pruned.data(), fcount * 4);
+        k::native_mmvq_ids_group(dfids.as<int32_t>(), fcount, dfgrp.ptr, stream);
+        k::native_mmvq_ids_group(dfids_all.as<int32_t>(), fcount, dfgrp_all.ptr, stream);
+
+        const size_t q8_out_bytes = k::native_q8_1_bytes(fnf, fcount);
+        const size_t q8_row_bytes = k::native_q8_1_bytes(fnf, 1);
+
+        // Ungrouped poly_mul_*_k1_gu_swiglu_q8 zeroes id < 0 rows (expect_skip_byte == 0x00).
+        // Grouped poly_mul_*_k1g_gu_swiglu_q8 skips id < 0 rows excluded by poly_mmvq_ids_group
+        // (leaving the 0x5A sentinel untouched, matching poly_mul_*_k1g's pruned-slot contract).
+        auto cmp_q8_with_skip = [&](const Buffer& got_b, const Buffer& ref_b, const std::vector<int32_t>& ids_v,
+                                    uint8_t expect_skip_byte, const char* lbl) {
+            auto gv = got_b.read<uint8_t>(q8_out_bytes);
+            auto rv = ref_b.read<uint8_t>(q8_out_bytes);
+            int mism = 0;
+            const size_t nblk_row = size_t(fnf / 32);
+            for (int r = 0; r < fcount; ++r) {
+                const size_t base = size_t(r) * q8_row_bytes;
+                if (ids_v[r] < 0) {
+                    for (size_t i = 0; i < q8_row_bytes; ++i)
+                        if (gv[base + i] != expect_skip_byte) ++mism;
+                } else {
+                    for (size_t b = 0; b < nblk_row; ++b) {
+                        const uint8_t* gb = gv.data() + base + b * 36;
+                        const uint8_t* rb = rv.data() + base + b * 36;
+                        _Float16 gd, gs, rd, rs;
+                        std::memcpy(&gd, gb, 2); std::memcpy(&gs, gb + 2, 2);
+                        std::memcpy(&rd, rb, 2); std::memcpy(&rs, rb + 2, 2);
+                        if (std::abs(float(gd) - float(rd)) > 1e-4f + 2e-3f * std::abs(float(rd))) ++mism;
+                        if (std::abs(float(gs) - float(rs)) > 1e-3f + 2e-3f * std::abs(float(rs))) ++mism;
+                        for (int j = 0; j < 32; ++j) {
+                            const float vg = float(gd) * float(int8_t(gb[4 + j]));
+                            const float vr = float(rd) * float(int8_t(rb[4 + j]));
+                            if (std::abs(vg - vr) > std::max(2e-3f, 2.0f * std::abs(float(rd)))) ++mism;
+                        }
+                    }
+                }
+            }
+            std::printf("%s: %d mismatches across %zu bytes\n", lbl, mism, q8_out_bytes);
+            return mism;
+        };
+
+        for (int ftype : {12, 17, 18, 22, 40}) {
+            auto ft = ggml_type(ftype);
+            ggml_quantize_init(ft);
+            const size_t gu_half_bytes = k::native_mmvq_weight_bytes(ftype, fni, fnf);
+            const size_t exp_bytes = 2 * gu_half_bytes;
+            std::vector<uint8_t> fpacked(exp_bytes * n_exp);
+            ggml_quantize_chunk(ft, fwf.data(), fpacked.data(), 0, n_exp * (2 * fnf), fni, fimp.data());
+            Buffer dfw(fpacked.size());
+            dfw.put(fpacked.data(), fpacked.size());
+            std::vector<const void*> ftab(n_exp);
+            for (int e = 0; e < n_exp; ++e) ftab[e] = static_cast<uint8_t*>(dfw.ptr) + size_t(e) * exp_bytes;
+            Buffer dftab(n_exp * sizeof(void*));
+            dftab.put(ftab.data(), n_exp * sizeof(void*));
+
+            Buffer fg_ref(size_t(fcount) * 2 * fnf * 4), fq_ref(q8_out_bytes), fq_ung(q8_out_bytes), fq_grp(q8_out_bytes),
+                fq_all_u(q8_out_bytes), fq_all_g(q8_out_bytes);
+            for (int every : {1, 8}) {
+                // Unfused reference: native_mmvq_ids + swiglu_rows_quantize_q8_1
+                k::MmvqIds ref_ids{dftab.as<const void*>(), dfids_ref.as<int32_t>(), 0, fqx.ptr,
+                                   k::native_q8_1_bytes(fni), every, fg_ref.as(), size_t(2 * fnf)};
+                k::native_mmvq_ids(ftype, ref_ids, fcount, fni, 2 * fnf, stream);
+                p::swiglu_rows_quantize_q8_1(fg_ref.as(), fq_ref.ptr, fnf, fcount, stream);
+
+                // Pre-fill outputs with non-zero sentinel (0x5A) to verify ungrouped zeroes id == -1 and grouped leaves it untouched
+                ck(g::memset_async(fq_ung.ptr, 0x5A, q8_out_bytes, stream));
+                ck(g::memset_async(fq_grp.ptr, 0x5A, q8_out_bytes, stream));
+                ck(g::memset_async(fq_all_u.ptr, 0x5A, q8_out_bytes, stream));
+                ck(g::memset_async(fq_all_g.ptr, 0x5A, q8_out_bytes, stream));
+
+                p::MmvqIdsGuSwiglu gu_ung{dftab.as<const void*>(), dfids.as<int32_t>(), 0, gu_half_bytes,
+                                          fqx.ptr, k::native_q8_1_bytes(fni), every, fq_ung.ptr};
+                p::MmvqIdsGuSwiglu gu_grp = gu_ung;
+                gu_grp.q8_out = fq_grp.ptr;
+                gu_grp.group_buf = dfgrp.ptr;
+                gu_grp.group_ready = true;
+
+                p::MmvqIdsGuSwiglu gu_all_u = gu_ung;
+                gu_all_u.ids = dfids_all.as<int32_t>();
+                gu_all_u.q8_out = fq_all_u.ptr;
+                p::MmvqIdsGuSwiglu gu_all_g = gu_all_u;
+                gu_all_g.q8_out = fq_all_g.ptr;
+                gu_all_g.group_buf = dfgrp_all.ptr;
+                gu_all_g.group_ready = true;
+
+                const bool ok_u = p::native_mmvq_ids_gu_swiglu_q8(ftype, gu_ung, fcount, fni, fnf, stream);
+                const bool ok_g = p::native_mmvq_ids_gu_swiglu_q8(ftype, gu_grp, fcount, fni, fnf, stream);
+                const bool ok_au = p::native_mmvq_ids_gu_swiglu_q8(ftype, gu_all_u, fcount, fni, fnf, stream);
+                const bool ok_ag = p::native_mmvq_ids_gu_swiglu_q8(ftype, gu_all_g, fcount, fni, fnf, stream);
+                ck(g::stream_synchronize(stream));
+                if (!ok_u || !ok_g || !ok_au || !ok_ag) {
+                    std::printf("FAIL: native_mmvq_ids_gu_swiglu_q8 returned false for %s every=%d\n",
+                                ggml_type_name(ft), every);
+                    ++bad;
+                    continue;
+                }
+                char flbl[128];
+                std::snprintf(flbl, sizeof(flbl), "gu_swiglu_q8 ungrouped %s every=%d", ggml_type_name(ft), every);
+                bad += cmp_q8_with_skip(fq_ung, fq_ref, fids, 0x00, flbl);
+                std::snprintf(flbl, sizeof(flbl), "gu_swiglu_q8 grouped %s every=%d", ggml_type_name(ft), every);
+                bad += cmp_q8_with_skip(fq_grp, fq_ref, fids, 0x5A, flbl);
+                std::snprintf(flbl, sizeof(flbl), "gu_swiglu_q8 all-pruned ungrouped %s every=%d", ggml_type_name(ft), every);
+                bad += cmp_q8_with_skip(fq_all_u, fq_ref, fids_all_pruned, 0x00, flbl);
+                std::snprintf(flbl, sizeof(flbl), "gu_swiglu_q8 all-pruned grouped %s every=%d", ggml_type_name(ft), every);
+                bad += cmp_q8_with_skip(fq_all_g, fq_ref, fids_all_pruned, 0x5A, flbl);
             }
         }
     }

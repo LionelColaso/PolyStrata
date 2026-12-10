@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cctype>
 #include <condition_variable>
@@ -2513,8 +2514,9 @@ void usage() {
                  "                         0.25 for head_dim >= 256, 1.0 below)\n"
                  "  --basinkv-beta F       BasinKV SphereIndex subspace radius weight >= 0 (default 0.10)\n"
                  "  --ple-direct           opt-in: read a qwen4exp PLE n-gram table's rows straight from disk through the\n"
-                 "                         Direct n-gram row reader the Flash Next engine uses (unbuffered reads, a ~100 MB\n"
-                 "                         row cache, SSD keep-alive) in place of a host map of its file; not on Metal\n"
+                 "                         Direct n-gram row reader the Flash Next engine uses (unbuffered reads / F_NOCACHE\n"
+                 "                         on macOS, a ~100 MB row cache sized by STRATA_PLE_CACHE_ROWS, SSD keep-alive) in\n"
+                 "                         place of a host map of its file\n"
                  "  --ple-gguf PATH        opt-in: take a qwen4exp PLE n-gram table (per_layer_token_embd.weight) from\n"
                  "                         this GGUF instead of the model shards (format and width read from the file)\n"
                  "  --kv fmt               the K and V attention caches' format, opt-in: fp16 (default,\n"
@@ -2617,6 +2619,10 @@ void usage() {
                  "                         q5_0, q4_0 or iq4_nl) at load: fewer bytes a token, and the answers move\n"
                  "                         a little (default: the file's types; setup gives an 8 GB card q5_k); off\n"
                  "                         or none says the default (the last --attn-requant counts)\n"
+                 "  --dense-requant SPEC   Qwen4: opt-in load-time dense weight requantization to SPEC (q4_k, q4_0,\n"
+                 "                         q5_0, q5_k or iq4_nl, with optional +head suffix for output.weight): lower\n"
+                 "                         per-token memory traffic and more VRAM for routed experts (never upsizes\n"
+                 "                         smaller tensors; default: off; off or none disables it)\n"
                  "  --loop-bf16            Inkling 2: its loop controllers' matrices in BF16, not F32;\n"
                  "                         --no-loop-bf16 says the default (F32; the last one counts)\n"
                  "  --loopcd-hidden F      Inkling 2 & Looped Qwen4: optional LoopCD-Hidden extrapolation weight at loop exit\n"
@@ -2636,7 +2642,16 @@ void usage() {
                  "                         (STRATA_POLY_EXPERT_TILES=0: a launch a run of slots again)\n"
                  "  --skip-weight F        in place of --tail-skip: an expert outside VRAM that every token of a\n"
                  "                         window weighs under F of its experts' weight is left out (default 0 = off)\n"
-                 "  --cache-bias F         qwen35moe and Inkling 2: a token's router scores (Inkling 2: its gate\n"
+                 "  --gpu-skip-weight F    opt-in GPU-native pruning: drop experts whose normalized routing weight\n"
+                 "                         is under F (subject to --gpu-skip-min; range [0, 1), default 0 = off;\n"
+                 "                         STRATA_GPU_SKIP_WEIGHT=F overrides)\n"
+                 "  --gpu-route-top N      opt-in GPU-native pruning: cap kept experts to top N in GPU routing\n"
+                 "                         (0 = off; STRATA_GPU_ROUTE_TOP=N overrides)\n"
+                 "  --gpu-skip-min K       minimum experts kept per token when --gpu-skip-weight > 0 (default 2;\n"
+                 "                         >= 1; STRATA_GPU_SKIP_MIN=K overrides)\n"
+                 "  --tail-renorm          renormalize remaining kept experts' weights after pruning to preserve\n"
+                 "                         original routing energy (--no-tail-renorm turns it off; STRATA_TAIL_RENORM=1)\n"
+                 "  --cache-bias F         qwen35moe, qwen4exp and Inkling 2: a token's router scores (Inkling 2: its gate\n"
                  "                         plus bias) get F added for each expert in VRAM before it picks, as it\n"
                  "                         comes a few at a time; the weights stay the router's own: fewer\n"
                  "                         experts on the CPU, and the answers move (default 0 = off)\n"
@@ -2818,6 +2833,11 @@ int main(int argc, char** argv) {
             for (char& c : low) c = (char) std::tolower((unsigned char) c);
             o.attn_requant = (low == "off" || low == "none") ? std::string() : t;
         }
+        else if (a == "--dense-requant") {
+            std::string low = val();
+            for (char& c : low) c = (char) std::tolower((unsigned char) c);
+            o.dense_requant = (low == "off" || low == "none") ? std::string() : low;
+        }
         else if (a == "--loop-bf16") o.loop_bf16 = true;
         else if (a == "--no-loop-bf16") o.loop_bf16 = false;
         else if (a == "--loopcd-hidden") {
@@ -2837,6 +2857,38 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-int8") o.prompt_int8 = 1;
         else if (a == "--no-prompt-int8") o.prompt_int8 = 0;
         else if (a == "--skip-weight") o.skip_weight = (float) std::atof(val());
+        else if (a == "--gpu-skip-weight") {
+            const char* raw = val();
+            char* end = nullptr;
+            const float x = std::strtof(raw, &end);
+            if (end == raw || *end != '\0' || !std::isfinite(x) || x < 0.f || x >= 1.f) {
+                std::fprintf(stderr, "strata-poly: --gpu-skip-weight %s: expected a number in [0, 1)\n", raw);
+                std::exit(2);
+            }
+            o.gpu_skip_weight = x;
+        }
+        else if (a == "--gpu-route-top") {
+            const char* raw = val();
+            char* end = nullptr;
+            const long x = std::strtol(raw, &end, 10);
+            if (end == raw || *end != '\0' || x < 0 || x > INT_MAX) {
+                std::fprintf(stderr, "strata-poly: --gpu-route-top %s: expected a non-negative integer\n", raw);
+                std::exit(2);
+            }
+            o.gpu_route_top = (int) x;
+        }
+        else if (a == "--gpu-skip-min") {
+            const char* raw = val();
+            char* end = nullptr;
+            const long x = std::strtol(raw, &end, 10);
+            if (end == raw || *end != '\0' || x < 1 || x > INT_MAX) {
+                std::fprintf(stderr, "strata-poly: --gpu-skip-min %s: expected an integer >= 1\n", raw);
+                std::exit(2);
+            }
+            o.gpu_skip_min = (int) x;
+        }
+        else if (a == "--tail-renorm") o.tail_renorm = true;
+        else if (a == "--no-tail-renorm") o.tail_renorm = false;
         else if (a == "--cache-bias") o.cache_bias = (float) std::atof(val());
         else if (a == "--layer-split") o.layer_split = val();
         else if (a == "--expert-gpu") o.expert_gpu = std::atoi(val());

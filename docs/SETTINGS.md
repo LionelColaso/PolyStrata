@@ -11,7 +11,7 @@ A number or a word is set like any environment variable, for example `STRATA_KVA
 (`terminal/strata-<model>.json`), which the server passes to the engine. The Strata project's Terminal writes it there with
 `strata launch --set NAME=value`.
 
-## Switches you can turn on (379)
+## Switches you can turn on (387)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -99,6 +99,9 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_GFX12_RING` | on / off | AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_GFX906_ATTN_QUERY_SWIZZLE` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-08-gfx906-qsa-query-swizzle/README.md) |
 | `STRATA_GFX906_ATTN_REDUCE12` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_GPU_ROUTE_TOP` | number | Mac | - |
+| `STRATA_GPU_SKIP_MIN` | number | Mac | - |
+| `STRATA_GPU_SKIP_WEIGHT` | number | Mac | - |
 | `STRATA_GRAPH_PRIO` | number | NVIDIA | [DETAILS.md](DETAILS.md) |
 | `STRATA_GR_DOWN_TG` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [DGX_SPARK_LINUX.md](DGX_SPARK_LINUX.md) |
 | `STRATA_GR_FUSED` | on / off | NVIDIA and AMD | - |
@@ -267,6 +270,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_PIPELINE_DEBUG` | on / off | NVIDIA and AMD, Intel Arc | [MULTI_GPU.md](MULTI_GPU.md) |
 | `STRATA_PIPE_ADAPT_EVERY` | text | NVIDIA and AMD | [BATCHING.md](BATCHING.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
 | `STRATA_PIPE_BYIELD_NODRAIN` | on / off | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
+| `STRATA_PLE_CACHE_ROWS` | number | NVIDIA and AMD, Mac | [qwen4.md](models/qwen4.md) |
 | `STRATA_PLE_COMPACT` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_PLE_COPY_STREAM` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_POLY_DENSE_TC_MIN_N` | number | NVIDIA and AMD | - |
@@ -274,6 +278,9 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_PASS_GRAPHS` | number | NVIDIA and AMD | - |
 | `STRATA_POLY_PIN_WORKERS` | on / off | NVIDIA and AMD | [GLM.md](GLM.md) |
 | `STRATA_POLY_PREFILL_FAST` | on / off | NVIDIA and AMD | - |
+| `STRATA_POLY_SME_MIN_ROWS` | number | Mac | - |
+| `STRATA_POLY_SME_PREFILL` | on / off | Mac | - |
+| `STRATA_POLY_SME_SHARE` | number | Mac | - |
 | `STRATA_POLY_STAGE_NEXT` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_STAGE_RING` | on / off | NVIDIA and AMD | [inkling.md](models/inkling.md) |
 | `STRATA_POLY_STREAM_STAGE` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
@@ -374,6 +381,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_SWAP_HALF` | number | NVIDIA and AMD | - |
 | `STRATA_SYCL_BMG_EXPERT_WINDOW` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_GEMM_STAGE` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
+| `STRATA_TAIL_RENORM` | on / off | NVIDIA and AMD, Mac | - |
 | `STRATA_TEST_BELL_SLEEP_US` | number | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
 | `STRATA_TMAC_ISA` | on / off | NVIDIA and AMD | - |
 | `STRATA_TMAC_Q2_MODE` | on / off | NVIDIA and AMD | [README.md](bench-results/2026-12-07-community-rtx-5060-laptop-cold-q2-lut/README.md) |
@@ -529,7 +537,7 @@ version made it the default.
 | `STRATA_QUANT_ROWS4` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_QWEN4_BELL` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_QWEN4_KERNEL_TABLES` | on / off | NVIDIA | - | [qwen4.md](models/qwen4.md) |
-| `STRATA_QWEN4_PLE_AHEAD` | text | NVIDIA and AMD | - | [qwen4.md](models/qwen4.md) |
+| `STRATA_QWEN4_PLE_AHEAD` | text | NVIDIA and AMD, Mac | - | [qwen4.md](models/qwen4.md) |
 | `STRATA_RDNA_KQ_ALL` | on / off | NVIDIA and AMD | v0.2.19 | - |
 | `STRATA_REMOTE_SPIN` | on / off | NVIDIA, AMD, Intel Arc | v0.2.16 | - |
 | `STRATA_RESIDENT_PIN` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | [DETAILS.md](DETAILS.md), [TROUBLESHOOTING.md](TROUBLESHOOTING.md), [UNSLOTH_Q4.md](UNSLOTH_Q4.md) |
