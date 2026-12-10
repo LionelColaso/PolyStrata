@@ -394,7 +394,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
         )
         args_16 = cfg_16["args"]
         self.assertEqual(P.flag_value(args_16, "--shared-prefix-mib"), "512")
-        self.assertEqual(P.flag_value(args_16, "--shared-prefix-dir"), "/tmp/qwen4-pack/shared-prefix")
+        self.assertEqual(Path(P.flag_value(args_16, "--shared-prefix-dir")), Path("/tmp/qwen4-pack/shared-prefix"))
         self.assertEqual(P.flag_value(args_16, "--conversation-cache-mib"), "1024")
         self.assertEqual(P.flag_value(args_16, "--conversation-cache-min-free-mib"), "1024")
         self.assertEqual(P.flag_value(args_16, "--prefill-cache-bias"), "1.0")
@@ -469,6 +469,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertNotIn(forbidden, plan_48["args"])
         self.assertNotIn("reasoning_budget_tokens", plan_48["cfg_updates"])
 
+    @unittest.skipIf(sys.platform == "win32", "run-qwen4.sh is a macOS Apple Silicon bash launcher")
     def test_run_qwen4_launcher_dry_run_modes_and_ram_scaling(self):
         self.assertTrue(RUN_QWEN4_SH.is_file(), f"missing launcher: {RUN_QWEN4_SH}")
         with tempfile.TemporaryDirectory() as td:
