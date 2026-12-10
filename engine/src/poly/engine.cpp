@@ -5918,7 +5918,7 @@ void Engine::shared_scratch() {
     const size_t n = (size_t) buf_rows_, e = n * n_embd_;
     const size_t ff = n * std::max({n_ff_, n_ff_shexp_, 2 * n_ff_exp_});
     const size_t card_ff =
-        (bell_multi_ && bells()) ? std::max(ff, (size_t) card_rows() * 2 * (size_t) n_ff_exp_) : ff;
+        n_ff_exp_ > 0 ? std::max(ff, (size_t) card_rows() * 2 * (size_t) n_ff_exp_) : ff;
     // the draft block works in it too (draft_input()); read() keeps two calls' rows in it
     r_ = fbuf(std::max(streams(), draft_ ? 3 : 1) * (size_t) (read_rows_ > rows_ ? 2 : 1) * n * n_embd_);
     cur_ = fbuf(e);
@@ -6051,9 +6051,9 @@ void Engine::alloc() {
         assign_scratch();
     }
 
-    const int q_max = std::max({n_embd_, n_ff_, n_ff_exp_, n_ff_shexp_, widest(), 256});
+    const int q_max = std::max({n_embd_, n_ff_, n_ff_exp_, n_ff_shexp_, widest(), d_proj_.n_in, 256});
     xq_ = dmalloc(n * kernels::native_q8_1_bytes(n_embd_), "scratch");
-    const size_t q8_bytes = (bell_multi_ && bells())
+    const size_t q8_bytes = n_ff_exp_ > 0
                                 ? std::max(n * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256),
                                            (size_t) card_rows() * kernels::native_q8_1_bytes(n_ff_exp_))
                                 : n * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256);
@@ -6169,7 +6169,7 @@ void Engine::alloc() {
                    need.halves, blas_);
         if (blas_ws_ && blas_ws_bytes_ > 0) mmq_->set_blas_workspace(blas_ws_, blas_ws_bytes_);
 #endif
-        const size_t card_rr = (bell_multi_ && bells()) ? std::max(rr, (size_t) card_rows()) : rr;
+        const size_t card_rr = std::max(rr, (size_t) card_rows());
         d_ids_ = (int32_t*) dmalloc(card_rr * sizeof(int32_t), "scratch");
         d_wts_ = (float*) dmalloc(card_rr * sizeof(float), "scratch");
         d_grp_ = dmalloc(kernels::kMmvqIdsGroupBytes, "scratch");
