@@ -4775,9 +4775,19 @@ void Qwen4::sync_hot_ring(int64_t pos) {
     }
 }
 
+std::string Qwen4::row_format_tag() const {
+    if (!basinkv_on()) return {};
+    const BasinKvPool* pool = basinkv_of(0);
+    const BasinHostQuant hq = pool ? pool->config().host_quant : basinkv_parse_host_quant(opt_.basinkv_kv_quant);
+    const uint64_t seed = pool ? pool->config().wht_seed : BasinKvConfig{}.wht_seed;
+    return "basinkv:packed:v1:" + std::string(basinkv_host_quant_name(hq)) + ":seed=" + std::to_string(seed);
+}
+
 size_t Qwen4::card_row_bytes() const {
     if (basinkv_on()) {
-        const size_t kv_b = (size_t) n_attn_slots_ * 2 * (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
+        const BasinKvPool* pool = basinkv_of(0);
+        const BasinHostQuant hq = pool ? pool->config().host_quant : basinkv_parse_host_quant(opt_.basinkv_kv_quant);
+        const size_t kv_b = (size_t) n_attn_slots_ * basinkv_packed_row_bytes(n_kv_, head_dim_, hq);
         const size_t idx_b = basinkv_qsa_on() ? (size_t) n_qsa_slots_ * (size_t) idx_dim_ * sizeof(float) : 0;
         return kv_b + idx_b;
     }
@@ -4805,13 +4815,13 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     const int ring = kv_ring();
     if (basinkv_on()) {
         BasinKvPool* pool = basinkv_cur();
-        const size_t row = (size_t) n_kv_ * head_dim_ * sizeof(uint16_t), bytes = (size_t) n * row;
+        if (!pool) return;
+        const size_t row = pool->packed_row_bytes(), bytes = (size_t) n * row;
         for (const CacheSlot& B : slots_) {
-            if (!pool || B.basin_layer < 0) continue;
+            if (B.basin_layer < 0) continue;
             if (B.il == n_layer_) pool->pad_zeros_to(B.basin_layer, (int32_t) (first + n), st_);
-            pool->export_rows_f16(B.basin_layer, (int32_t) first, (int32_t) n,
-                                  (uint16_t*) dst, (uint16_t*) (dst + bytes), st_);
-            dst += 2 * bytes;
+            pool->export_rows_packed(B.basin_layer, (int32_t) first, (int32_t) n, dst, st_);
+            dst += bytes;
         }
         if (!basinkv_qsa_on()) return;
     } else if (nvfp4_kv()) {
@@ -4903,14 +4913,14 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
     const int ring = kv_ring();
     if (basinkv_on()) {
         BasinKvPool* pool = basinkv_cur();
-        const size_t row = (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
+        if (!pool) return;
+        const size_t row = pool->packed_row_bytes();
         const size_t sk = (size_t) (first - from) * row, all = (size_t) count * row;
         for (const CacheSlot& B : slots_) {
-            if (!pool || B.basin_layer < 0) continue;
-            const uint16_t* k_src = (const uint16_t*) (src + sk);
-            const uint16_t* v_src = (const uint16_t*) (src + all + sk);
-            pool->import_rows_f16(B.basin_layer, k_src, v_src, (int32_t) first, (int32_t) n, st_);
-            src += 2 * all;
+            if (B.basin_layer < 0) continue;
+            if (B.il == n_layer_) pool->pad_zeros_to(B.basin_layer, (int32_t) first, st_);
+            pool->import_rows_packed(B.basin_layer, src + sk, (int32_t) first, (int32_t) n, st_);
+            src += all;
         }
         if (!basinkv_qsa_on()) return;
     } else if (nvfp4_kv()) {
