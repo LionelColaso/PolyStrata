@@ -22194,7 +22194,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/attention.cpp",
-     "line": 192,
+     "line": 191,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22215,7 +22215,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "poly/metal",
-   "note": "Rollback switch for 16KB simdgroup_matrix D=256 flash attention on Metal (engine/metal/src/poly/attention.cpp:192); default on, =0 falls back to poly_flash_g_256_1",
+   "note": "Rollback switch for 16KB simdgroup_matrix D=256 flash attention on Metal (engine/metal/src/poly/attention.cpp:191); default on, =0 falls back to poly_flash_g_256_1",
    "retire_after": "",
    "retired_in": ""
   },
