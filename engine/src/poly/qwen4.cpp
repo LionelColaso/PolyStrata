@@ -2111,14 +2111,16 @@ void Qwen4::ple(Block& B, int n) {
                      ple_gated_, ple_conv_in_, n_embd_, hc_, n, rms_eps_, st_);
     if (rows_of_) {
         SeqStates ss;
+        ss.snap_fmt = (int) snap_dtype_;
+        ss.snap_ovf = d_snap_ovf_;
         for (int i = 0, m; i < n && ss.n < SeqStates::kMax; i += m) {
             const int s = rows_of_[i].seq;
             m = i + 1 < n && rows_of_[i + 1].seq == s ? 2 : 1;
-            float* snap = rows_of_[i].snap;
+            void* snap = rows_of_[i].snap;
             ss.first[ss.n] = i;
             ss.rows[ss.n] = m;
             ss.state[ss.n] = seq_state(s, B.ple_hist);
-            ss.snap[ss.n++] = snap ? snap + (B.ple_hist - state_) : nullptr;
+            ss.snap[ss.n++] = snap ? snap_ptr(snap, (size_t) (B.ple_hist - state_)) : nullptr;
         }
         if (n <= SeqStates::kMax) {
             q4_ple_conv_res_seqs(ple_conv_in_, ple_gated_, fp(B.ple_conv1d), ss, r_, hc_dim_, ple_conv_k_, ple_dil_, st_);
@@ -2126,16 +2128,18 @@ void Qwen4::ple(Block& B, int n) {
             for (int i = 0, m; i < n; i += m) {
                 const int s = rows_of_[i].seq;
                 m = i + 1 < n && rows_of_[i + 1].seq == s ? 2 : 1;
-                float* snap = rows_of_[i].snap;
+                void* snap = rows_of_[i].snap;
                 const size_t off = (size_t) i * (size_t) hc_dim_;
                 q4_ple_conv_res(ple_conv_in_ + off, ple_gated_ + off, fp(B.ple_conv1d),
                                 seq_state(s, B.ple_hist), r_ + off, hc_dim_, ple_conv_k_, ple_dil_, m, st_,
-                                snap ? snap + (B.ple_hist - state_) : nullptr, rec_n_, snap ? 1u : 0u);
+                                snap ? snap_ptr(snap, (size_t) (B.ple_hist - state_)) : nullptr, snap_stride_,
+                                snap ? 1u : 0u, (int) snap_dtype_, d_snap_ovf_);
             }
         }
     } else {
         q4_ple_conv_res(ple_conv_in_, ple_gated_, fp(B.ple_conv1d), B.ple_hist, r_, hc_dim_, ple_conv_k_, ple_dil_,
-                        n, st_, snap_bits_ ? snap_at_ + (B.ple_hist - state_) : nullptr, rec_n_, snap_bits_);
+                        n, st_, snap_bits_ ? snap_ptr(snap_at_, (size_t) (B.ple_hist - state_)) : nullptr, snap_stride_,
+                        snap_bits_, (int) snap_dtype_, d_snap_ovf_);
     }
 }
 
@@ -2257,18 +2261,20 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
 #if !defined(STRATA_GPU_METAL)
         if (rows_of_) {
             SeqStates conv, delta;
+            conv.snap_fmt = delta.snap_fmt = (int) snap_dtype_;
+            conv.snap_ovf = delta.snap_ovf = d_snap_ovf_;
             for (int i = 0, m; i < n && conv.n < SeqStates::kMax; i += m) {
                 const int s = rows_of_[i].seq;
                 m = i + 1 < n && rows_of_[i + 1].seq == s ? 2 : 1;
-                float* snap = rows_of_[i].snap;
+                void* snap = rows_of_[i].snap;
                 for (SeqStates* q : {&conv, &delta}) {
                     q->first[q->n] = i;
                     q->rows[q->n] = m;
                 }
                 conv.state[conv.n] = seq_state(s, S.past);
-                conv.snap[conv.n++] = snap ? snap + (S.past - state_) : nullptr;
+                conv.snap[conv.n++] = snap ? snap_ptr(snap, (size_t) (S.past - state_)) : nullptr;
                 delta.state[delta.n] = seq_state(s, S.s);
-                delta.snap[delta.n++] = snap ? snap + (S.s - state_) : nullptr;
+                delta.snap[delta.n++] = snap ? snap_ptr(snap, (size_t) (S.s - state_)) : nullptr;
             }
             q4_gdn_decode_fused_seqs(qkv_gate_, beta_alpha_, fp(B.conv), conv, qkv_, alpha_, beta_,
                                      fp(B.dt), fp(B.a), delta, fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
@@ -2280,15 +2286,17 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
         q4_gdn_decode_fused(qkv_gate_, beta_alpha_, fp(B.conv), S.past, qkv_, alpha_, beta_,
                             fp(B.dt), fp(B.a), S.s, fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
                             s_dim_, v_heads_, k_heads_, n, rms_eps_, st_,
-                            snap_bits_ ? snap_at_ + (S.past - state_) : nullptr,
-                            snap_bits_ ? snap_at_ + (S.s - state_) : nullptr,
-                            rec_n_, snap_bits_);
+                            snap_bits_ ? snap_ptr(snap_at_, (size_t) (S.past - state_)) : nullptr,
+                            snap_bits_ ? snap_ptr(snap_at_, (size_t) (S.s - state_)) : nullptr,
+                            snap_stride_, snap_bits_, (int) snap_dtype_, d_snap_ovf_);
         lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
         return;
     }
 #if defined(STRATA_GPU_METAL)
     if (rows_of_ && opt_.metal_optimize && B.wqkv_gate.p && B.beta_alpha.p && s_dim_ == 128 && n < 16) {
         SeqStates conv, delta;
+        conv.snap_fmt = delta.snap_fmt = (int) snap_dtype_;
+        conv.snap_ovf = delta.snap_ovf = d_snap_ovf_;
         bool fits = true;
         for (int i = 0, m; i < n; i += m) {
             const int s = rows_of_[i].seq;
@@ -2297,15 +2305,15 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                 fits = false;
                 break;
             }
-            float* snap = rows_of_[i].snap;
+            void* snap = rows_of_[i].snap;
             for (SeqStates* q : {&conv, &delta}) {
                 q->first[q->n] = i;
                 q->rows[q->n] = m;
             }
             conv.state[conv.n] = seq_state(s, S.past);
-            conv.snap[conv.n++] = snap ? snap + (S.past - state_) : nullptr;
+            conv.snap[conv.n++] = snap ? snap_ptr(snap, (size_t) (S.past - state_)) : nullptr;
             delta.state[delta.n] = seq_state(s, S.s);
-            delta.snap[delta.n++] = snap ? snap + (S.s - state_) : nullptr;
+            delta.snap[delta.n++] = snap ? snap_ptr(snap, (size_t) (S.s - state_)) : nullptr;
         }
         if (fits && conv.n >= 1 && conv.n <= 16) {
             const Dev* ws[2] = {&B.wqkv_gate, &B.beta_alpha};
@@ -2319,7 +2327,7 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                               (d_inner_ % 32 == 0);
             q4_gdn_decode_fused_seqs(qkv_gate_, beta_alpha_, fp(B.conv), conv, qkv_, alpha_, beta_,
                                      fp(B.dt), fp(B.a), delta, fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
-                                     s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, rec_n_);
+                                     s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, snap_stride_);
             lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
             return;
         }
@@ -2385,18 +2393,20 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
     if (rows_of_) {
 #if !defined(STRATA_GPU_METAL)
         SeqStates conv, delta;
+        conv.snap_fmt = delta.snap_fmt = (int) snap_dtype_;
+        conv.snap_ovf = delta.snap_ovf = d_snap_ovf_;
         for (int i = 0, m; i < n && conv.n < SeqStates::kMax; i += m) {
             const int s = rows_of_[i].seq;
             m = i + 1 < n && rows_of_[i + 1].seq == s ? 2 : 1;
-            float* snap = rows_of_[i].snap;
+            void* snap = rows_of_[i].snap;
             for (SeqStates* q : {&conv, &delta}) {
                 q->first[q->n] = i;
                 q->rows[q->n] = m;
             }
             conv.state[conv.n] = seq_state(s, S.past);
-            conv.snap[conv.n++] = snap ? snap + (S.past - state_) : nullptr;
+            conv.snap[conv.n++] = snap ? snap_ptr(snap, (size_t) (S.past - state_)) : nullptr;
             delta.state[delta.n] = seq_state(s, S.s);
-            delta.snap[delta.n++] = snap ? snap + (S.s - state_) : nullptr;
+            delta.snap[delta.n++] = snap ? snap_ptr(snap, (size_t) (S.s - state_)) : nullptr;
         }
         if (n <= SeqStates::kMax) {
             conv4_silu_seqs(proj, conv, fp(B.conv), qkv_, conv_dim_, st_);
@@ -2409,20 +2419,23 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
         for (int i = 0, m; i < n; i += m) {
             const int s = rows_of_[i].seq;
             m = i + 1 < n && rows_of_[i + 1].seq == s ? 2 : 1;
-            float* snap = rows_of_[i].snap;
+            void* snap = rows_of_[i].snap;
             const size_t c = (size_t) i * conv_dim_, h = (size_t) i * v_heads_, d = (size_t) i * d_inner_;
             conv4_silu(proj + c, seq_state(s, S.past), fp(B.conv), qkv_ + c, conv_dim_, m, st_,
-                       snap ? snap + (S.past - state_) : nullptr, rec_n_, snap ? 1u : 0u);
+                       snap ? snap_ptr(snap, (size_t) (S.past - state_)) : nullptr, snap_stride_, snap ? 1u : 0u,
+                       (int) snap_dtype_, d_snap_ovf_);
             gdn_step_sigmoid(qkv_ + c, alpha + h, beta + h, fp(B.dt), fp(B.a), seq_state(s, S.s), z + d,
                              fp(B.o_norm), gated_ + d, s_dim_, v_heads_, k_heads_, m, rms_eps_, st_,
-                             snap ? snap + (S.s - state_) : nullptr, rec_n_, snap ? 1u : 0u);
+                             snap ? snap_ptr(snap, (size_t) (S.s - state_)) : nullptr, snap_stride_, snap ? 1u : 0u,
+                             (int) snap_dtype_, d_snap_ovf_);
         }
         lin(B.wo, gated_, ao_, n);
         return;
     }
 
     conv4_silu(proj, S.past, fp(B.conv), qkv_, conv_dim_, n, st_,
-               snap_bits_ ? snap_at_ + (S.past - state_) : nullptr, rec_n_, snap_bits_);
+               snap_bits_ ? snap_ptr(snap_at_, (size_t) (S.past - state_)) : nullptr, snap_stride_, snap_bits_,
+               (int) snap_dtype_, d_snap_ovf_);
 #ifdef STRATA_POLY_GDN_MMA
     if (!(gdn_mma_.enabled() && !recording_ &&
           gdn_mma_step_sigmoid(qkv_, alpha, beta, fp(B.dt), fp(B.a), S.s, z, fp(B.o_norm), gated_,
@@ -2430,7 +2443,8 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
 #endif
     gdn_step_sigmoid(qkv_, alpha, beta, fp(B.dt), fp(B.a), S.s, z, fp(B.o_norm), gated_,
                      s_dim_, v_heads_, k_heads_, n, rms_eps_, st_,
-                     snap_bits_ ? snap_at_ + (S.s - state_) : nullptr, rec_n_, snap_bits_);
+                     snap_bits_ ? snap_ptr(snap_at_, (size_t) (S.s - state_)) : nullptr, snap_stride_, snap_bits_,
+                     (int) snap_dtype_, d_snap_ovf_);
     lin(B.wo, gated_, ao_, n);
 }
 

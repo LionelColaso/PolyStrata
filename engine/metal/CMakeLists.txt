@@ -380,6 +380,9 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
   target_include_directories(poly_conversations_test PRIVATE ${S}/poly)
   add_test(NAME poly_conversations_test COMMAND poly_conversations_test)
   set_tests_properties(poly_conversations_test PROPERTIES LABELS "metal;poly;cpu")
+  add_executable(poly_wide_cap_test ${S}/poly/wide_cap_test.cpp)
+  add_test(NAME poly_wide_cap_test COMMAND poly_wide_cap_test)
+  set_tests_properties(poly_wide_cap_test PROPERTIES LABELS "metal;poly;cpu")
   add_test(NAME poly_tiny_lfm_batch COMMAND strata-poly --model ${CMAKE_CURRENT_BINARY_DIR}/tiny-lfm.gguf
     --tokens 1,2,3,4,5 --max-new 8 --max-context 128 --prompt-batch 32 --threads 2 --no-draft --batch 2 --check-batch 2)
   set_tests_properties(poly_tiny_lfm_batch PROPERTIES LABELS "metal;gpu;poly;synthetic"
