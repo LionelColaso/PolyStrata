@@ -787,7 +787,8 @@ public:
         if (mark_positions.back() != (int64_t) tokens.size()) return false;
         for (int32_t t : tokens)
             if (t < 0) return false;
-        upsert_disk_conv_locked(key, std::move(tokens), std::min<int64_t>(prompt, (int64_t) mark_positions.back()),
+        const int64_t last_mark = mark_positions.back();
+        upsert_disk_conv_locked(key, std::move(tokens), std::min<int64_t>(prompt, last_mark),
                                 std::move(mark_positions), std::move(disk_path), /*pending=*/false);
         return true;
     }
