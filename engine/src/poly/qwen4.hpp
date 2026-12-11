@@ -26,6 +26,7 @@
 #include <memory>
 #include <thread>
 #include <deque>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -130,6 +131,15 @@ protected:
 #endif
     void read_begins(const int32_t* tokens, int n) override;   // --ple-direct's prompt read-ahead
     void on_copy_seq(int from, int to) override;
+    bool supports_cow_prefix() const override;
+    uint64_t capture_cow_prefix(int64_t len) override;
+    bool prepare_save_rows(int64_t end) override;
+    std::vector<int32_t> take_lost_blocks() override;
+    bool mount_cow_prefix(uint64_t id, int64_t len) override;
+    bool has_cow_prefix(uint64_t id) const override;
+    size_t cow_prefix_bytes(uint64_t id) const override;
+    void release_cow_prefix(uint64_t id) override;
+    void reserve_cold(const int* seqs, const int* tokens, int n) override;
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
     int next_layer(int il) override;
@@ -539,6 +549,21 @@ private:
     void* h_qsa_vs_ = nullptr;
 
     // Opt-in BasinKV per-sequence sparse KV-cache offload & lookahead prefetch (--basinkv)
+    std::shared_ptr<BasinKvBlockStore> basin_store_;   ///< --basinkv-pool-mib: the shared cold-block pool, else null
+    // --basinkv-pool-mib + --basinkv-qsa: the trunk QSA pooled block keys of each CoW prefix snapshot, which live
+    // outside BasinKV (S.idx_pool), keyed by the store's snapshot id
+    struct QsaCowLayer {
+        size_t slot = 0;           ///< index into slots_
+        int idx_block = 0;
+        std::vector<uint8_t> keys; ///< blocks [0, prefix_len / idx_block) of S.idx_pool
+    };
+    struct QsaCowSnapshot {
+        int64_t prefix_len = 0;
+        std::vector<QsaCowLayer> layers;
+        size_t bytes = 0;
+    };
+    std::unordered_map<uint64_t, QsaCowSnapshot> qsa_cow_snaps_;
+    void prune_qsa_cow_orphans();   ///< drops the keys of snapshots the store no longer has
     std::vector<std::unique_ptr<BasinKvPool>> basinkvs_;
     BasinKvPool* basinkv_of(int seq) const noexcept {
         return (seq >= 0 && (size_t) seq < basinkvs_.size()) ? basinkvs_[(size_t) seq].get() : nullptr;

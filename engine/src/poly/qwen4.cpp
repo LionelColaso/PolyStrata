@@ -1,6 +1,7 @@
 // src/poly/qwen4.cpp - Qwen4 MoE (llama.cpp architecture "qwen4exp") forward pass, QSA indexer, PLE engram, and 4-stream MTP.
 // Reference: llama.cpp src/models/qwen4exp.cpp and src/llama-memory-hybrid-idx.cpp.
 #include "qwen4.hpp"
+#include "basinkv_paged.hpp"
 
 #include "draft_head_q4.hpp"
 #include "fattn.hpp"
@@ -219,6 +220,7 @@ Qwen4::~Qwen4() {
     if (ev_df2_tap_) cudaEventDestroy((cudaEvent_t) ev_df2_tap_);
     df2_.reset();
     basinkvs_.clear();
+    basin_store_.reset();
     if (ple_stream_) cudaStreamSynchronize(cs(ple_stream_));
     if (ev_ple_) cudaEventDestroy((cudaEvent_t) ev_ple_);
     if (ple_stream_) cudaStreamDestroy(cs(ple_stream_));
@@ -1313,10 +1315,13 @@ void Qwen4::alloc_caches() {
         cfg.summary_first_layer = (cfg.external_scores && n_basin_qsa > 0 && basin_qsa_prefix) ? n_basin_qsa : 0;
         cfg.device_id    = device_;
         const int n_seqs = std::max(1, opt_.batch + 1);
+        basin_store_ = basinkv_make_store(cfg, n_seqs, opt_.basinkv_pool_mib, "Qwen4");
         basinkvs_.resize((size_t) n_seqs);
         for (int s = 0; s < n_seqs; ++s) {
             basinkvs_[(size_t) s] = std::make_unique<BasinKvPool>();
-            basinkvs_[(size_t) s]->init(cfg);
+            if (basin_store_) basinkvs_[(size_t) s]->init(cfg, basin_store_);
+            else basinkvs_[(size_t) s]->init(cfg);
+            basinkvs_[(size_t) s]->set_seq_tag(s);
         }
         const BasinKvFootprint fp = basinkvs_[0]->footprint();
         const double mib = 1.0 / double(1024 * 1024);
@@ -6328,6 +6333,9 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     if (basinkv_on()) {
         BasinKvPool* pool = basinkv_cur();
         if (!pool) return;
+        // The MTP pad and a tail flush take cold blocks: promise them first, so they cannot use another's.
+        if (!basinkv_prepare_save(basin_store_.get(), pool, first + n, st_))
+            throw KvFull("BasinKV paged cold pool: no blocks to save these rows; existing rows are preserved");
         const size_t row = pool->packed_row_bytes(), bytes = (size_t) n * row;
         for (const CacheSlot& B : slots_) {
             if (B.basin_layer < 0) continue;
@@ -6522,6 +6530,124 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
         src += (size_t) count * key_b;
     }
     if (ring > 0 && !basinkv_on()) sync_hot_ring(first + n);
+}
+
+// --basinkv-pool-mib / --basinkv-paged: cold-pool reservation and CoW prefix snapshots (Metal only)
+void Qwen4::reserve_cold(const int* seqs, const int* tokens, int n) {
+    basinkv_reserve_cold(basin_store_.get(), [this](int s) { return basinkv_of(s); },
+                         [this](int s) { return seq_pos(s); }, seqs, tokens, n, st_);
+}
+
+std::vector<int32_t> Qwen4::take_lost_blocks() {
+    return basin_store_ ? basin_store_->take_lost() : std::vector<int32_t>{};
+}
+
+bool Qwen4::prepare_save_rows(int64_t end) {
+    if (!basin_store_) return true;
+    return basinkv_prepare_save(basin_store_.get(), basinkv_cur(), end, st_);
+}
+
+void Qwen4::prune_qsa_cow_orphans() {
+    for (auto it = qsa_cow_snaps_.begin(); it != qsa_cow_snaps_.end();) {
+        if (!basin_store_ || !basin_store_->has_prefix(it->first)) it = qsa_cow_snaps_.erase(it);
+        else ++it;
+    }
+}
+
+bool Qwen4::supports_cow_prefix() const {
+    return basin_store_ && !next_;
+}
+
+uint64_t Qwen4::capture_cow_prefix(int64_t len) {
+    BasinKvPool* pool = basinkv_cur();
+    if (!supports_cow_prefix() || !pool || len <= 0 || len > pos_) return 0;
+    prune_qsa_cow_orphans();
+    // The MTP layer's rows lag the trunk by one; pad it so the snapshot holds len rows on every layer.
+    int mtp = -1;
+    for (const CacheSlot& S : slots_)
+        if (S.il == n_layer_ && S.basin_layer >= 0) { mtp = S.basin_layer; break; }
+    // A pool too short for the pad or the tail flush: no CoW snapshot (the caller falls back to a host copy).
+    uint64_t id = 0;
+    try {
+        if (!basinkv_prepare_save(basin_store_.get(), pool, len, st_)) return 0;
+        if (mtp >= 0) pool->pad_zeros_to(mtp, (int32_t) len, st_);
+        id = pool->capture_prefix_cow((int32_t) len, st_);
+    } catch (const BasinKvPoolExhausted&) {
+        return 0;
+    } catch (const KvFull&) {
+        return 0;
+    }
+    if (id == 0 || !basinkv_qsa_on()) return id;
+    // --basinkv-qsa: the pooled block keys the trunk indexer scores live outside BasinKV; the snapshot keeps the
+    // complete blocks of [0, len) on the host (the open block's raw rows come back with the checkpoint's state)
+    try {
+        QsaCowSnapshot snap;
+        snap.prefix_len = len;
+        const size_t key_b = (size_t) idx_dim_ * sizeof(float);
+        ck(cudaStreamSynchronize(cs(st_)), "capture CoW QSA keys");
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            const CacheSlot& S = slots_[i];
+            const Block& B = blocks_[(size_t) S.il];
+            if (!S.idx_pool || B.idx_block <= 0) continue;
+            QsaCowLayer layer;
+            layer.slot = i;
+            layer.idx_block = B.idx_block;
+            const size_t bytes = (size_t) (len / B.idx_block) * key_b;
+            if (bytes > 0) {
+                layer.keys.resize(bytes);
+                ck(cudaMemcpy(layer.keys.data(), S.idx_pool, bytes, cudaMemcpyDeviceToHost), "capture CoW QSA keys");
+            }
+            snap.bytes += bytes;
+            snap.layers.push_back(std::move(layer));
+        }
+        qsa_cow_snaps_[id] = std::move(snap);
+    } catch (...) {
+        basin_store_->release_prefix(id, st_);
+        throw;
+    }
+    return id;
+}
+
+bool Qwen4::mount_cow_prefix(uint64_t id, int64_t len) {
+    BasinKvPool* pool = basinkv_cur();
+    if (!supports_cow_prefix() || !pool || id == 0) return false;
+    prune_qsa_cow_orphans();
+    if (!basin_store_->has_prefix(id)) return false;
+    // with --basinkv-qsa a snapshot without its QSA keys cannot be mounted: nothing is touched
+    const auto qsa = basinkv_qsa_on() ? qsa_cow_snaps_.find(id) : qsa_cow_snaps_.end();
+    if (basinkv_qsa_on() && qsa == qsa_cow_snaps_.end()) return false;
+    if (len > 0) cover_pages(len);   // the attention caches' pages, as load_rows() maps them
+    if (!pool->mount_prefix_cow(id, (int32_t) len, st_)) return false;
+    if (qsa == qsa_cow_snaps_.end()) return true;
+    const QsaCowSnapshot& snap = qsa->second;
+    const int64_t at = len >= 0 ? std::min(len, snap.prefix_len) : snap.prefix_len;
+    const size_t key_b = (size_t) idx_dim_ * sizeof(float);
+    for (const QsaCowLayer& layer : snap.layers) {
+        if (layer.slot >= slots_.size() || layer.idx_block <= 0) continue;
+        const CacheSlot& S = slots_[layer.slot];
+        if (!S.idx_pool) continue;
+        const size_t bytes = std::min((size_t) (at / layer.idx_block) * key_b, layer.keys.size());
+        if (bytes > 0) ck(cudaMemcpy(S.idx_pool, layer.keys.data(), bytes, cudaMemcpyHostToDevice), "mount CoW QSA keys");
+    }
+    return true;
+}
+
+bool Qwen4::has_cow_prefix(uint64_t id) const {
+    if (!basin_store_ || id == 0 || !basin_store_->has_prefix(id)) return false;
+    return !basinkv_qsa_on() || qsa_cow_snaps_.count(id) != 0;
+}
+
+size_t Qwen4::cow_prefix_bytes(uint64_t id) const {
+    if (!basin_store_ || id == 0) return 0;
+    size_t bytes = basin_store_->prefix_bytes(id);
+    if (const auto it = qsa_cow_snaps_.find(id); it != qsa_cow_snaps_.end()) bytes += it->second.bytes;
+    return bytes;
+}
+
+void Qwen4::release_cow_prefix(uint64_t id) {
+    qsa_cow_snaps_.erase(id);
+    if (basin_store_ && id != 0) basin_store_->release_prefix(id);
+    prune_qsa_cow_orphans();
 }
 
 }  // namespace strata::poly

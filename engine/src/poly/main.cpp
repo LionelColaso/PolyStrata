@@ -6,6 +6,7 @@
 // The protocol is the one `strata --serve` speaks (src/program/generate.cpp): GEN, GENI for a prompt with pictures,
 // STOP and QUIT in, and RESUME, PP, T, DONE and ERR out.
 #include "conversations.hpp"
+#include "basinkv.hpp"
 #include "engine.hpp"
 #include "runtime.hpp"
 #include "sampler.hpp"
@@ -80,6 +81,8 @@ using strata::poly::BatchMtpMode;
 using strata::poly::CacheOptions;
 using strata::poly::Conversations;
 using strata::poly::Engine;
+// the shared-prefix cache reaches the paged BasinKV pool's CoW snapshots through these (--basinkv-pool-mib)
+static_assert(strata::poly::detail::HasCowPrefixApi<Engine>::value, "Engine must expose the CoW prefix hooks");
 using strata::poly::Guesses;
 using strata::poly::KvFmt;
 using strata::poly::Options;
@@ -2319,7 +2322,78 @@ int serve(Session& ss) {
             prefetched_pos = -1;
         }
     } solo_df2;
+    // --basinkv-pool-mib: the shared cold pool fails a slot's sequence, not the engine.  end_slot(): its answer
+    // ends (BDONE ... length) and its sequence starts again empty.  lost(): the sequences whose blocks the pool
+    // dropped start again; sequence 0's while a prompt read (between()) holds it is flagged for that read to fail.
+    bool seq0_lost = false;
+    bool paged_capture_skip_logged = false;
+    const auto paged_error = [&](const std::exception& e) {
+        return engine.basinkv_paged() &&
+               (dynamic_cast<const strata::poly::KvFull*>(&e) != nullptr ||
+                dynamic_cast<const strata::poly::BasinKvPoolExhausted*>(&e) != nullptr ||
+                dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e) != nullptr);
+    };
+    // Back to sequence 0 after a failure: never throws (a window or step left half done is dropped first).
+    const auto bind0 = [&]() {
+        try {
+            engine.bind(0);
+        } catch (const std::exception& e) {
+            if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+            std::fprintf(stderr, "strata-poly: batch: %s; dropping the unkept rows\n", e.what());
+            engine.abandon_pending();
+            try { engine.bind(0); } catch (const std::exception& e2) {
+                if (is_fatal_gpu_exception(e2)) exit_poly_fatal_gpu(e2.what());
+                std::fprintf(stderr, "strata-poly: batch: %s\n", e2.what());
+            }
+        }
+    };
+    const auto end_slot = [&](size_t b) {
+        Slot& sl = slots[b];
+        if (sl.active)
+            std::printf("BDONE %zu %lld length %.1f%s\n", b, sl.produced, ms_since(sl.t0),
+                        strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+        sl = Slot{};
+        if (solo_df2.slot == (int) b) solo_df2.prefetched = false;
+        try {
+            engine.bind((int) b + 1);
+            engine.reset();
+        } catch (const std::exception& e) {
+            if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+            std::fprintf(stderr, "strata-poly: batch: slot %zu: %s\n", b, e.what());
+        }
+        bind0();
+    };
+    const auto lost = [&](const strata::poly::BasinKvBlockLost& e, bool seq0_busy) {
+        std::fprintf(stderr, "strata-poly: %s\n", e.what());
+        for (int32_t q : e.seqs) {
+            if (q <= 0) {
+                seq0_lost = true;
+            } else if ((size_t) q <= slots.size()) {
+                end_slot((size_t) q - 1);
+            }
+        }
+        if (seq0_lost && !seq0_busy) {
+            seq0_lost = false;
+            ss.kept.drop();
+            try {
+                engine.bind(0);
+                engine.reset();
+            } catch (const std::exception& ce) {
+                if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
+            }
+        }
+        bind0();
+        std::fflush(stdout);
+    };
+    // Blocks the pool lost since the last look (a finished step's commits; or put aside by a reserve that was not
+    // theirs): those sequences start again here, never in another sequence's request.
+    const auto drain_lost = [&](bool seq0_busy) {
+        if (!engine.basinkv_paged()) return;
+        std::vector<int32_t> l = engine.take_lost_all();
+        if (!l.empty()) lost(strata::poly::BasinKvBlockLost(std::move(l)), seq0_busy);
+    };
     const auto step = [&](bool seq0_busy = false) -> bool {
+        drain_lost(seq0_busy);
         seqs.clear();
         feed.clear();
         which.clear();
@@ -2508,7 +2582,27 @@ int serve(Session& ss) {
                                     strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
                     std::fflush(stdout);
                     return true;
+                } catch (const strata::poly::BasinKvBlockLost& e) {
+                    engine.abandon_pending();   // a window keep() did not settle: the slot starts again
+                    lost(e, seq0_busy);
+                    if (slots[b].active || !slots[b].held.empty()) end_slot(b);   // in no known state
+                    std::fflush(stdout);
+                    return true;
+                } catch (const strata::poly::BasinKvPoolExhausted& e) {
+                    std::fprintf(stderr, "strata-poly: batch-df2: %s; slot %zu starts again\n", e.what(), b);
+                    engine.abandon_pending();
+                    end_slot(b);
+                    std::fflush(stdout);
+                    return true;
                 } catch (const strata::poly::KvFull& e) {
+                    if (engine.basinkv_paged()) {
+                        // (paged: keep() may have failed half way) the slot starts again
+                        std::fprintf(stderr, "strata-poly: batch-df2: %s; slot %zu starts again\n", e.what(), b);
+                        engine.abandon_pending();
+                        end_slot(b);
+                        std::fflush(stdout);
+                        return true;
+                    }
                     std::fprintf(stderr, "strata-poly: batch-df2: %s; ending slot %zu\n", e.what(), b);
                     std::printf("BDONE %zu %lld length %.1f%s\n", b, sl.produced, ms_since(sl.t0),
                                 strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
@@ -2526,6 +2620,10 @@ int serve(Session& ss) {
             }
         }
         solo_df2.prefetched = false;
+        // --basinkv-pool-mib: a step the shared cold pool cannot take first gives it the blocks that finished slots
+        // still hold for a later request (once), then ends the step's answers as below
+        bool reclaimed = false;
+    retry_step:
         try {
             if (guessing) {
                 guess.resize(seqs.size());
@@ -2540,7 +2638,41 @@ int serve(Session& ss) {
                 if (on_card) engine.step_picks();
                 engine.step(seqs.data(), feed.data(), (int) seqs.size());
             }
+        } catch (const strata::poly::BasinKvBlockLost& e) {
+            if (!e.before_change) engine.abandon_pending();
+            lost(e, seq0_busy);
+            // Found before the step changed anything: the other slots keep their rows and their answers end
+            // here (as for KvFull below).  Found inside the step: their sequences are in no known state.
+            for (size_t b : which) {
+                if (!e.before_change) {
+                    end_slot(b);
+                } else if (slots[b].active) {
+                    Slot& sl = slots[b];
+                    std::printf("BDONE %zu %lld length %.1f%s\n", b, sl.produced, ms_since(sl.t0),
+                                strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+                    sl.active = false;
+                }
+            }
+            std::fflush(stdout);
+            return true;
         } catch (const strata::poly::KvFull& e) {
+            if (engine.basinkv_paged() && !reclaimed) {
+                reclaimed = true;
+                size_t freed = 0;
+                for (size_t b = 0; b < slots.size(); ++b)
+                    if (!slots[b].active && !slots[b].held.empty()) {
+                        slots[b] = Slot{};
+                        engine.bind((int) b + 1);
+                        engine.reset();
+                        ++freed;
+                    }
+                engine.bind(0);
+                if (freed > 0) {
+                    std::fprintf(stderr, "strata-poly: batch: %s; freed %zu finished slot(s) and tries the step again\n",
+                                 e.what(), freed);
+                    goto retry_step;
+                }
+            }
             // The attention caches could not grow for the step, and what they hold is as it was: the step's answers
             // end here, as at the end of the context, and the engine takes the next requests.
             std::fprintf(stderr, "strata-poly: batch: %s; the step's %zu answers end here\n", e.what(), which.size());
@@ -2550,6 +2682,15 @@ int serve(Session& ss) {
                             strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
                 sl.active = false;
             }
+            if (engine.basinkv_paged()) bind0();   // (a throw may have left a slot's sequence bound)
+            std::fflush(stdout);
+            return true;
+        } catch (const strata::poly::BasinKvPoolExhausted& e) {
+            // The shared cold pool ran out inside the step (past its reservation): the step's sequences are in no
+            // known state, so they start again empty and their answers end here.
+            std::fprintf(stderr, "strata-poly: batch: %s; the step's %zu answers end here\n", e.what(), which.size());
+            engine.abandon_pending();
+            for (size_t b : which) end_slot(b);
             std::fflush(stdout);
             return true;
         } catch (const std::exception& e) {
@@ -2624,12 +2765,23 @@ int serve(Session& ss) {
                 engine.keep_step(kept.data());
             } catch (const std::exception& e) {
                 if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                if (paged_error(e)) {
+                    // The step's tokens are out; its sequences are in no known state: they start again.
+                    std::fprintf(stderr, "strata-poly: batch: %s; the step's %zu sequences start again\n", e.what(),
+                                 which.size());
+                    engine.abandon_pending();   // keep_step() did not settle the step's rows
+                    if (const auto* bl = dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e)) lost(*bl, seq0_busy);
+                    for (size_t b : which) end_slot(b);
+                    std::fflush(stdout);
+                    return true;
+                }
                 std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
                 std::printf("ERR %s\n", e.what());
                 std::fflush(stdout);
                 return false;
             }
         }
+        drain_lost(seq0_busy);   // the step's own commits that lost a block (its readback finished them)
         std::fflush(stdout);
         return true;
     };
@@ -2787,6 +2939,10 @@ int serve(Session& ss) {
             if (!step(/*seq0_busy=*/true)) {
                 failed = true;
                 throw std::runtime_error("a batch step failed");
+            }
+            if (seq0_lost) {   // the paged cold pool lost a block of the read's own sequence: the read fails
+                seq0_lost = false;
+                throw std::runtime_error("the BasinKV paged cold pool lost a block of this prompt's sequence");
             }
             ++burst_steps;
             ss.maybe_shrink_host_ram(false);
@@ -3010,7 +3166,16 @@ int serve(Session& ss) {
             }
             bool pin_reused = false;
             Conversations<Engine>::PinDiskInfo existing_disk;
-            const auto r = ss.kept.pin_current(slot_name, resident, &pin_reused, &existing_disk);
+            Conversations<Engine>::Restored r = Conversations<Engine>::Restored::other;
+            try {
+                r = ss.kept.pin_current(slot_name, resident, &pin_reused, &existing_disk);
+            } catch (const std::exception& e) {
+                if (!paged_error(e)) throw;
+                // --basinkv-pool-mib: the cold pool cannot save the rows; the conversation stays as it is
+                if (const auto* bl = dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e)) lost(*bl, false);
+                refuse(strata::core::SessionError::memory, e.what());
+                continue;
+            }
             if (r == Conversations<Engine>::Restored::memory) {
                 refuse(strata::core::SessionError::memory, "no memory for pinned prefix");
                 continue;
@@ -3236,6 +3401,7 @@ int serve(Session& ss) {
                 std::function<void()> capture_prefix;
                 if (ss.flags.o.auto_prefix_mib > 0 && pictures.at.empty() && prefix_at > 0 && prefix_at < n) {
                     capture_prefix = [&]() {
+                      try {
                         ss.drain_completed_prefix_saves();
                         bool captured_new = false;
                         bool explicit_pin_hit = false;
@@ -3251,6 +3417,18 @@ int serve(Session& ss) {
                                                                  std::filesystem::file_time_type::clock::now(), tec);
                             }
                         }
+                      } catch (const std::exception& e) {
+                        // --basinkv-pool-mib: no blocks for the capture's rows: no shared prefix this time, the
+                        // request goes on (a lost block of this sequence still fails it)
+                        if (!engine.basinkv_paged() || dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e) ||
+                            !paged_error(e))
+                            throw;
+                        if (!paged_capture_skip_logged) {
+                            std::fprintf(stderr, "strata-poly: shared prefix cache: capture skipped (%s); logged once\n",
+                                         e.what());
+                            paged_capture_skip_logged = true;
+                        }
+                      }
                     };
                 }
                 r = ss.generate(
@@ -3298,6 +3476,9 @@ int serve(Session& ss) {
             if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
             pictures.release_views();
             if (failed) return 1;   // step() said ERR: the slots' sequences are in no known state
+            // --basinkv-pool-mib: other sequences the pool lost blocks of start again too (sequence 0 below)
+            if (const auto* bl = dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e)) lost(*bl, true);
+            seq0_lost = false;
             // the engine's state is unknown now: the conversation it was reading is lost
             ss.kept.drop();
             try { engine.end_read(); } catch (const std::exception& ce) {
@@ -3344,7 +3525,7 @@ int serve(Session& ss) {
         ss.kept.release();
         if (admit >= 0) {
             Slot& sl = slots[(size_t) admit];
-            const bool goes_on = std::strcmp(r.finish, "length") == 0 && first >= 0 && admit_max > 1 &&
+            bool goes_on = std::strcmp(r.finish, "length") == 0 && first >= 0 && admit_max > 1 &&
                                  n + 2 <= engine.max_context();
             sl = Slot{};
             try {
@@ -3352,10 +3533,19 @@ int serve(Session& ss) {
                 sl.held = ahead ? ids : ss.kept.seq();
             } catch (const std::exception& e) {
                 if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
-                std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
-                std::printf("ERR %s\n", e.what());
-                std::fflush(stdout);
-                return 1;
+                if (paged_error(e)) {
+                    // The answer is done (DONE above); the slot cannot hold its sequence for a next turn: it starts
+                    // again empty and the answer does not go on in it (BADM <slot> 0).
+                    std::fprintf(stderr, "strata-poly: batch: %s; slot %d starts again\n", e.what(), admit);
+                    if (const auto* bl = dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e)) lost(*bl, false);
+                    end_slot((size_t) admit);
+                    goes_on = false;
+                } else {
+                    std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
+                    std::printf("ERR %s\n", e.what());
+                    std::fflush(stdout);
+                    return 1;
+                }
             }
             if (goes_on) {
                 sl.active = true;
@@ -3401,10 +3591,21 @@ int serve(Session& ss) {
                 }
             } catch (const std::exception& e) {
                 if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
-                std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
-                std::printf("ERR %s\n", e.what());
-                std::fflush(stdout);
-                return 1;
+                if (paged_error(e)) {
+                    // The co-read slots are in no known state: they start again empty and get no BCOK, so their
+                    // BGENs read their prompts alone.
+                    std::fprintf(stderr, "strata-poly: batch: %s; the co-read slots start again\n", e.what());
+                    engine.abandon_pending();   // the step's rows were not kept
+                    if (const auto* bl = dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e)) lost(*bl, false);
+                    for (const CoReq* c : co_used) end_slot((size_t) c->slot);
+                    std::fflush(stdout);
+                    co_used.clear();
+                } else {
+                    std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
+                    std::printf("ERR %s\n", e.what());
+                    std::fflush(stdout);
+                    return 1;
+                }
             }
             for (size_t i = 0; i < co_used.size(); ++i) {
                 Slot& sl = slots[(size_t) co_used[i]->slot];
@@ -3689,6 +3890,9 @@ void usage() {
                  "  --basinkv-hot-quant Q  opt-in BasinKV GPU hot-slab format: fp16 (default) or q8_0 (~47%% less hot VRAM)\n"
                  "  --basinkv-qsa          pick BasinKV's blocks with the model's own QSA indexer instead of the quest /\n"
                  "                         sphere index (qwen4exp; keeps trunk indexers resident; eager decode, no CUDA graph)\n"
+                 "  --basinkv-pool-mib X   opt-in, Metal only: one shared pool of BasinKV cold blocks for all sequences,\n"
+                 "                         X MiB, auto, or 0/off (default off: each sequence keeps its own full cold area)\n"
+                 "  --basinkv-paged        the same as --basinkv-pool-mib auto\n"
                  "  --basinkv-alpha F      BasinKV Quest shrunk-box radius weight in [0, 1] (default -1 = auto:\n"
                  "                         0.25 for head_dim >= 256, 1.0 below)\n"
                  "  --basinkv-beta F       BasinKV SphereIndex subspace radius weight >= 0 (default 0.10)\n"
@@ -4060,6 +4264,15 @@ int main(int argc, char** argv) {
         else if (a == "--basinkv-kv-quant") o.basinkv_kv_quant = val();
         else if (a == "--basinkv-hot-quant") o.basinkv_hot_quant = val();
         else if (a == "--basinkv-qsa") o.basinkv_qsa = true;
+        else if (a == "--basinkv-paged") o.basinkv_pool_mib = -1;
+        else if (a == "--basinkv-pool-mib") {
+            try {
+                o.basinkv_pool_mib = strata::poly::basinkv_parse_pool_mib(val());
+            } catch (const std::invalid_argument& e) {
+                std::fprintf(stderr, "strata-poly: %s\n", e.what());
+                return 2;
+            }
+        }
         else if (a == "--basinkv-alpha") {
             const char* raw = val();
             char* end = nullptr;
