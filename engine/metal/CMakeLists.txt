@@ -380,6 +380,9 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
   target_include_directories(poly_conversations_test PRIVATE ${S}/poly)
   add_test(NAME poly_conversations_test COMMAND poly_conversations_test)
   set_tests_properties(poly_conversations_test PROPERTIES LABELS "metal;poly;cpu")
+  add_executable(poly_wide_cap_test ${S}/poly/wide_cap_test.cpp)
+  add_test(NAME poly_wide_cap_test COMMAND poly_wide_cap_test)
+  set_tests_properties(poly_wide_cap_test PROPERTIES LABELS "metal;poly;cpu")
   add_test(NAME poly_tiny_lfm_batch COMMAND strata-poly --model ${CMAKE_CURRENT_BINARY_DIR}/tiny-lfm.gguf
     --tokens 1,2,3,4,5 --max-new 8 --max-context 128 --prompt-batch 32 --threads 2 --no-draft --batch 2 --check-batch 2)
   set_tests_properties(poly_tiny_lfm_batch PROPERTIES LABELS "metal;gpu;poly;synthetic"
@@ -451,6 +454,16 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
     $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen35moe.gguf --window 4)
   set_tests_properties(poly_tiny_qwen_draft PROPERTIES LABELS "metal;gpu;poly;synthetic"
     RESOURCE_LOCK metal_gpu TIMEOUT 120 FIXTURES_REQUIRED tiny_qwen35moe)
+  add_test(NAME poly_tiny_qwen_conv_compact COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/conv_cache_compact_test.py
+    $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen35moe.gguf qwen35moe)
+  set_tests_properties(poly_tiny_qwen_conv_compact PROPERTIES LABELS "metal;gpu;poly;synthetic"
+    RESOURCE_LOCK metal_gpu TIMEOUT 120 FIXTURES_REQUIRED tiny_qwen35moe)
+  add_test(NAME poly_tiny_glm5_conv_compact COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/conv_cache_compact_test.py
+    $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR}/tiny-glm5-next.gguf glm5-next)
+  set_tests_properties(poly_tiny_glm5_conv_compact PROPERTIES LABELS "metal;gpu;poly;synthetic"
+    RESOURCE_LOCK metal_gpu TIMEOUT 120 FIXTURES_REQUIRED tiny_glm5-next)
 endif()
 
 # strata-q36 retains its own host driver (MTP, batching and line protocol).

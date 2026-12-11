@@ -29,6 +29,7 @@
 #include "qwen35.hpp"
 #include "runtime.hpp"
 #include "split_plan.hpp"
+#include "wide_cap.hpp"
 #include "strata/poly/cold_budget.hpp"
 #include "strata/poly/cpu_topology.hpp"
 #include "strata/poly/kernels.hpp"
@@ -2330,6 +2331,44 @@ size_t Engine::metal_host_headroom() {
         }
     }
     return room;
+}
+
+bool Engine::metal_predict_partial_cache() const {
+    if (!opt_.gpu_experts || n_moe_ == 0) return false;
+    size_t total_moe_experts = 0;
+    size_t all_expert_bytes = 0;
+    for (const Layer& L : layers_) {
+        if (!L.moe) continue;
+        if (!kernels::native_mmvq_supported((int) L.gu_type) ||
+            !kernels::native_mmvq_supported((int) L.u_type) ||
+            !kernels::native_mmvq_supported((int) L.d_type)) {
+            return true;
+        }
+        const size_t unit = std::lcm(std::lcm(std::lcm(type_block_bytes(L.gu_type),
+                                                       type_block_bytes(L.u_type)),
+                                              type_block_bytes(L.d_type)),
+                                     size_t(8));
+        const size_t bytes = (L.gu2() + L.d_bytes + kTail + unit - 1) / unit * unit;
+        total_moe_experts += (size_t) n_expert_;
+        all_expert_bytes += bytes * (size_t) n_expert_;
+    }
+    if (total_moe_experts == 0) return false;
+    if (expert_cap_ >= 0) return (size_t) expert_cap_ < total_moe_experts;
+    size_t free_b = 0, total_b = 0;
+    ck(cudaMemGetInfo(&free_b, &total_b), "auto window budget");
+    const int res_mib = opt_.vram_reserve_mib >= 0 ? std::max(opt_.vram_reserve_mib, 256)
+                                                   : std::max(reserve_mib_, 256);
+    const size_t reserve = (size_t) res_mib << 20;
+    size_t avail_for_exp = free_b > reserve ? free_b - reserve : 0;
+    if (opt_.metal_balanced) {
+        const size_t small_cap = metal_small_ram_cap();
+        if (small_cap != SIZE_MAX) {
+            const size_t used = metal_current_allocated_bytes();
+            const size_t cap_room = small_cap > used ? small_cap - used : 0;
+            avail_for_exp = std::min(avail_for_exp, cap_room);
+        }
+    }
+    return all_expert_bytes > avail_for_exp;
 }
 
 void Engine::metal_sync_memory() {
@@ -5650,6 +5689,8 @@ void Engine::load(const Options& o) {
         throw std::runtime_error("0 to 256 experts can be on their way into the cache at a time (-1: the default)");
     if (opt_.window < 0 || opt_.window > 8)
         throw std::runtime_error("a window is 1 to 8 tokens, or 0 for the model's own");
+    if (opt_.partial_window != 0 && (opt_.partial_window < 2 || opt_.partial_window > kPartialWindowMax))
+        throw std::runtime_error("--partial-window is 0 (off) or 2 to 8 tokens");
     if (opt_.tail_skip < 0) throw std::runtime_error("--tail-skip (STRATA_ROUTE_TAIL_SKIP) cannot be negative");
     if (opt_.defer_rank < -1)
         throw std::runtime_error("--defer-rank (STRATA_DEFER_RANK) must be -1 (off) or non-negative");
@@ -6102,8 +6143,42 @@ void Engine::load(const Options& o) {
     // without such layers pays nothing for a longer one, and one whose layers leave the state after a few of a
     // window's tokens (snaps_spread()) no more than for four.  A repeat of the conversation can fill a window
     // of eight.  The layers are counted by now.
-    if (opt_.window == 0) opt_.window = recurrent_floats() == 0 || snaps_spread() ? 8 : 4;
+#if defined(STRATA_GPU_METAL)
+    bool auto_window = true;
+    if (const char* v = std::getenv("STRATA_AUTO_WINDOW"); v && *v) {
+        std::string s(v);
+        for (char& c : s) c = (char) std::tolower((unsigned char) c);
+        if (s == "0" || s == "off" || s == "false") auto_window = false;
+        else if (s == "1" || s == "on" || s == "true") auto_window = true;
+        else throw std::runtime_error(std::string("invalid STRATA_AUTO_WINDOW (expected 0/1/on/off): ") + v);
+    }
+#endif
+    if (opt_.window == 0) {
+        const bool has_recurrent = recurrent_floats() > 0;
+        opt_.window = (!has_recurrent || snaps_spread()) ? 8 : 4;
+#if defined(STRATA_GPU_METAL)
+        if (auto_window && has_recurrent && metal_predict_partial_cache()) {
+            const int next_w = metal_auto_window(opt_.window, has_recurrent, true, auto_window);
+            const int wide_w = partial_window(opt_.window, next_w, snaps_spread(), opt_.partial_window, kSnapPlaces);
+            if (wide_w != next_w) {
+                opt_.window = wide_w;
+                partial_window_on_ = true;
+                std::fprintf(stderr,
+                             "strata-poly: partial-cache Metal unified memory: auto --window %d (--partial-window; "
+                             "the draft block's guesses start at 2 tokens and widen while they are right)\n",
+                             opt_.window);
+            } else if (next_w != opt_.window) {
+                opt_.window = next_w;
+                std::fprintf(stderr,
+                             "strata-poly: partial-cache Metal unified memory: auto --window %d "
+                             "(override with --window N or STRATA_AUTO_WINDOW=0)\n",
+                             opt_.window);
+            }
+        }
+#endif
+    }
     opt_.window = std::min({opt_.window, opt_.prompt_batch, opt_.max_context});
+    partial_window_on_ = partial_window_on_ && opt_.window > 2;
     load_block_drafter();
     // A model that guesses its own block runs every layer for it, so on one card.  Off unless STRATA_BLOCK_GUESS=1:
     // a call of a few tokens costs about as much more as it has tokens, each with experts of its own, and the block is
@@ -6114,6 +6189,15 @@ void Engine::load(const Options& o) {
                    opt_.window > 1;
     if (block_guess_ && !own_blocks()) std::fprintf(stderr, "strata-poly: STRATA_BLOCK_GUESS: the model guesses its own blocks\n");
     alloc();
+    if (partial_window_on_ && snap_alloc_bytes_ > 0) {
+        // what the wider window's snapshots take from the expert cache, against the one --window 2 holds
+        const size_t slot = snap_stride_ * snap_elem_bytes();
+        const size_t narrow = (size_t) std::max(1, step_snap_slots_) * slot;
+        const double more = snap_alloc_bytes_ > narrow ? (double) (snap_alloc_bytes_ - narrow) / 1048576.0 : 0.0;
+        std::fprintf(stderr, "strata-poly: --partial-window: %d snapshots, %.1f MiB (+%.1f MiB against --window 2)%s\n",
+                     snap_places_, (double) snap_alloc_bytes_ / 1048576.0, more,
+                     snap_dtype_ == SnapDtype::kF32 ? "; --snap-dtype fp16 halves them" : "");
+    }
     if (!opt_.profile.empty()) read_profile(opt_.profile, (int) layers_.size(), n_expert_, prior_);
     fill_expert_cache();
 #if !defined(STRATA_GPU_METAL)
@@ -6448,7 +6532,7 @@ void Engine::load(const Options& o) {
     // save_state()'s pinned memory, and read()'s for the checkpoints inside a read, with the load: made at the
     // first checkpoint, it held a request up 32 ms
     if (!h_state_) {
-        h_state_bytes_ = card_state_bytes();
+        h_state_bytes_ = card_raw_state_bytes();
         h_state_ = (uint8_t*) hmalloc(h_state_bytes_, "pinned memory");
         cudaEvent_t ev = nullptr;
         ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
@@ -6606,15 +6690,45 @@ void Engine::alloc() {
         h_guess_ = (Likeliest*) hmalloc(sizeof(Likeliest), "pinned memory");   // likeliest() writes it
     }
     if (block_guess_) h_block_ = (Likeliest*) hmalloc((size_t) opt_.window * sizeof(Likeliest), "pinned memory");
-    // window(): the state after tokens of it, for keep(), and every token's logits
+    // window() and step() with guesses share one rollback snapshot allocation (strictly mutually exclusive via
+    // win_ > 0 / !step_seqs_.empty()). Default --snap-dtype f32 with --batch-mtp off keeps exact byte-identical sizing.
+    snap_dtype_ = opt_.snap_dtype;
+    if (snap_dtype_ != SnapDtype::kF32 && !supports_snap16()) {
+        std::fprintf(stderr, "strata-poly: --snap-dtype %s is not supported by this architecture; using f32\n",
+                     snap_dtype_ == SnapDtype::kFP16 ? "fp16" : "bf16");
+        snap_dtype_ = SnapDtype::kF32;
+    }
+    const size_t snap_eb = snap_elem_bytes();
+    snap_stride_ = snap_dtype_ == SnapDtype::kF32 ? rec_n_ : ((rec_n_ + 15u) & ~size_t(15u));
     snap_places_ = snaps_spread() ? std::min(opt_.window - 1, kSnapPlaces) : opt_.window - 1;
-    if (snap_places_ > 0)
-        snap_ = (float*) dmalloc(size_t(snap_places_) * rec_n_ * sizeof(float), "the recurrent state");
     // step() with guesses: every sequence's state after its first row
     const bool use_batch_mtp = opt_.batch_mtp && opt_.batch > 0 && draft_ && block_layer_ && !block_guess_ &&
                                !own_blocks() && !next_ && !pass_ && batch_heads() && (rec_n_ == 0 || rows_snaps());
-    if (use_batch_mtp && rec_n_ > 0)
-        step_snap_ = (float*) dmalloc(size_t(opt_.batch + 1) * rec_n_ * sizeof(float), "the recurrent state");
+    step_snap_slots_ = (use_batch_mtp && rec_n_ > 0) ? (opt_.batch + 1) : 0;
+    const size_t win_slots = snap_places_ > 0 ? (size_t) snap_places_ : 0u;
+    const size_t step_slots = (size_t) step_snap_slots_;
+    const size_t total_snap_slots = std::max(win_slots, step_slots);
+    snap_alloc_bytes_ = 0;
+    if (total_snap_slots > 0 && (rec_n_ > 0 || win_slots > 0)) {
+        const size_t bytes = total_snap_slots * snap_stride_ * snap_eb;
+        float* shared_snap = (float*) dmalloc(bytes, "the recurrent state");
+        snap_alloc_bytes_ = bytes;
+        if (win_slots > 0) snap_ = shared_snap;
+        if (step_slots > 0) step_snap_ = shared_snap;
+    }
+    if (snap_dtype_ == SnapDtype::kFP16 && snap_alloc_bytes_ > 0) {
+#if defined(STRATA_GPU_METAL)
+        d_snap_ovf_ = (uint32_t*) dmalloc(sizeof(uint32_t), "snapshot overflow flag");
+        h_snap_ovf_ = static_cast<uint32_t*>(gpu::host_view(d_snap_ovf_));
+        if (h_snap_ovf_) *h_snap_ovf_ = 0u;
+#else
+        h_snap_ovf_ = (uint32_t*) hmalloc(sizeof(uint32_t), "snapshot overflow flag", /*live=*/true);
+        *h_snap_ovf_ = 0u;
+        void* dev_ovf = nullptr;
+        ck(cudaHostGetDevicePointer(&dev_ovf, h_snap_ovf_, 0), "snapshot overflow flag");
+        d_snap_ovf_ = static_cast<uint32_t*>(dev_ovf);
+#endif
+    }
     if (use_batch_mtp) {
         step_h_ = (float*) dmalloc(2 * size_t(opt_.batch + 1) * dh * sizeof(float), "scratch");
         h_guesses_ = (Likeliest*) hmalloc(size_t(opt_.batch + 1) * sizeof(Likeliest), "pinned memory");
@@ -7063,26 +7177,44 @@ void Engine::refreeze_experts() {
 void Engine::save_state(uint8_t* dst) {
     OnCard here(device_, split_);
     heal_draft_gap();
-    const size_t bytes = card_state_bytes();
-    if (h_state_bytes_ < bytes) {
+    const size_t raw_bytes = card_raw_state_bytes();
+    if (h_state_bytes_ < raw_bytes) {
         hfree(h_state_);
         h_state_ = nullptr;
         h_state_bytes_ = 0;
-        h_state_ = (uint8_t*) hmalloc(bytes, "pinned memory");
-        h_state_bytes_ = bytes;
+        h_state_ = (uint8_t*) hmalloc(raw_bytes, "pinned memory");
+        h_state_bytes_ = raw_bytes;
+    }
+    for (int il = 0; il < (int) layers_.size(); ++il)
+        if (runs(il)) save_layer(il, pos_, h_state_);
+    save_last(h_state_);
+    sync_st("save state");
+    pack_card_state(h_state_, dst);
+    if (next_) next_->save_state(dst + card_state_bytes());
+}
+
+void Engine::save_raw_state(uint8_t* dst) {
+    OnCard here(device_, split_);
+    heal_draft_gap();
+    const size_t raw_bytes = card_raw_state_bytes();
+    if (h_state_bytes_ < raw_bytes) {
+        hfree(h_state_);
+        h_state_ = nullptr;
+        h_state_bytes_ = 0;
+        h_state_ = (uint8_t*) hmalloc(raw_bytes, "pinned memory");
+        h_state_bytes_ = raw_bytes;
     }
     for (int il = 0; il < (int) layers_.size(); ++il)
         if (runs(il)) save_layer(il, pos_, h_state_);
     save_last(h_state_);
     sync_st("save state");
     state_out(h_state_, dst);
-    if (next_) next_->save_state(dst + bytes);
+    if (next_) next_->save_raw_state(dst + raw_bytes);
 }
 
-// A card's state from pinned memory to its place, a piece a CPU thread.
-void Engine::state_out(const uint8_t* from, uint8_t* to) {
+void Engine::copy_parallel(const uint8_t* from, uint8_t* to, size_t bytes) const {
+    if (bytes == 0) return;
     constexpr size_t kPiece = size_t(1) << 20;
-    const size_t bytes = card_state_bytes();
     const int pieces = (int) ((bytes + kPiece - 1) / kPiece);
     const auto piece = [&](int i) {
         const size_t at = (size_t) i * kPiece;
@@ -7091,6 +7223,46 @@ void Engine::state_out(const uint8_t* from, uint8_t* to) {
     if (workers_) workers_->run(pieces, piece);
     else
         for (int i = 0; i < pieces; ++i) piece(i);
+}
+
+void Engine::pack_card_state(const uint8_t* raw, uint8_t* dst) const {
+    if (!checkpoint_bf16()) {
+        copy_parallel(raw, dst, card_raw_state_bytes());
+        return;
+    }
+    const auto run_chunks = [&](int pieces, auto&& fn) {
+        if (workers_) workers_->run(pieces, fn);
+        else
+            for (int i = 0; i < pieces; ++i) fn(i);
+    };
+    pack_state_f32_to_bf16(raw, dst, state_n_, extra_bytes(), run_chunks);
+}
+
+// Compact a raw checkpoint buffer into this card's idle h_state_ scratch (never overlapping in_read_ /
+// behind_states, since Settle::now() always completes before Engine::read() returns).
+void Engine::pack_state_stage(const uint8_t* raw) {
+    if (in_read_) throw std::logic_error("pack_state_stage: read() is still active");
+    const size_t raw_bytes = card_raw_state_bytes();
+    if (h_state_bytes_ < raw_bytes) {
+        OnCard here(device_, split_);
+        hfree(h_state_);
+        h_state_ = nullptr;
+        h_state_ = (uint8_t*) hmalloc(raw_bytes, "pinned memory");
+        h_state_bytes_ = raw_bytes;
+    }
+    pack_card_state(raw, h_state_);
+    if (next_) next_->pack_state_stage(raw + raw_bytes);
+}
+
+void Engine::pack_state_take(uint8_t* dst) const {
+    const size_t out_bytes = card_state_bytes();
+    copy_parallel(h_state_, dst, out_bytes);
+    if (next_) next_->pack_state_take(dst + out_bytes);
+}
+
+// A card's raw state from pinned memory to its place, a piece a CPU thread.
+void Engine::state_out(const uint8_t* from, uint8_t* to) {
+    copy_parallel(from, to, card_raw_state_bytes());
 }
 
 // Pinned buffers for the states of a read's checkpoints, where the layers' copies go in the stream: h_state_ for
@@ -7102,7 +7274,7 @@ void Engine::state_out(const uint8_t* from, uint8_t* to) {
 // still to make, the checkpoints' own (pageable) states the next read fills, and two states more; a checkpoint
 // without one goes straight to its state, as before.
 void Engine::mark_buffers() {
-    const size_t bytes = card_state_bytes();
+    const size_t bytes = card_raw_state_bytes();
     if (h_mark_bytes_ < bytes) {   // the states grew: the buffers made for the smaller ones go
         for (uint8_t* p : h_marks_) hfree(p);
         h_marks_.clear();
@@ -7127,7 +7299,7 @@ void Engine::mark_buffers() {
 // Null for a mark without a state or a buffer (it goes straight to its state).
 std::vector<uint8_t*> Engine::stage_marks(const Mark* marks, int n_marks) {
     std::vector<uint8_t*> staged((size_t) n_marks, nullptr);
-    const size_t bytes = card_state_bytes();
+    const size_t bytes = card_raw_state_bytes();
     bool first = h_state_bytes_ >= bytes;
     size_t k = 0, with_state = 0;
     for (int m = 0; m < n_marks; ++m) {
@@ -7158,9 +7330,30 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
     if (pos < 0 || pos > opt_.max_context) throw std::logic_error("load_state: the position is outside the context");
     OnCard here(device_, split_);
     sync_st("load state");
-    h2d(state_, src, state_n_ * sizeof(float));
-    sync_st("load state");
-    load_extra(src + state_n_ * sizeof(float), pos);
+    if (checkpoint_bf16()) {
+        if (state_n_ > 0) {
+            const size_t raw_bytes = card_raw_state_bytes();
+            if (h_state_bytes_ < raw_bytes) {
+                hfree(h_state_);
+                h_state_ = nullptr;
+                h_state_bytes_ = 0;
+                h_state_ = (uint8_t*) hmalloc(raw_bytes, "pinned memory");
+                h_state_bytes_ = raw_bytes;
+            }
+            const auto run_chunks = [&](int pieces, auto&& fn) {
+                if (workers_) workers_->run(pieces, fn);
+                else
+                    for (int i = 0; i < pieces; ++i) fn(i);
+            };
+            unpack_state_bf16_to_f32(src, h_state_, state_n_, run_chunks);
+            h2d(state_, h_state_, state_n_ * sizeof(float));
+            sync_st("load state");
+        }
+    } else {
+        h2d(state_, src, state_n_ * sizeof(float));
+        sync_st("load state");
+    }
+    load_extra(src + card_state_data_bytes(), pos);
     pos_ = draft_pos_ = pos;
     ahead_pos_ = -1;
     if (next_) next_->load_state(src + card_state_bytes(), pos);
@@ -13397,7 +13590,8 @@ void Engine::run(const int32_t* tokens, int n) {
             at = first[k];
             const int m = first[k + 1] - at;
             snap_bits_ = bits >> at & ((1u << m) - 1u);
-            snap_at_ = snap_ + size_t(std::popcount(bits & ((1u << at) - 1u))) * rec_n_;
+            snap_at_ = static_cast<float*>(
+                snap_ptr(snap_, size_t(std::popcount(bits & ((1u << at) - 1u))) * snap_stride_));
             ev_ = ev_row_[k];
             return m;
         };
@@ -13983,6 +14177,38 @@ bool Engine::steps_guesses() const {
            !pass_ && batch_heads() && (rec_n_ == 0 || (rows_snaps() && step_snap_));
 }
 
+void Engine::restore_snap(float* dst, const void* src, size_t n) {
+    if (n == 0) return;
+    if (snap_dtype_ == SnapDtype::kF32) {
+        ck(cudaMemcpyAsync(dst, src, n * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "snapshot restore");
+    } else if (snap_dtype_ == SnapDtype::kFP16) {
+        f16_to_f32(static_cast<const uint16_t*>(src), dst, n, st_);
+    } else {
+        bf16_to_f32(static_cast<const uint16_t*>(src), dst, n, st_);
+    }
+}
+
+void Engine::check_snap_overflow_and_fallback() {
+    if (snap_dtype_ != SnapDtype::kFP16 || !h_snap_ovf_) return;
+    // step() and window() already synchronized st_ before keep_step() / keep() ran, so any GPU atomic
+    // write to d_snap_ovf_ during the speculative forward pass is already visible here without extra sync.
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (*h_snap_ovf_ == 0u) return;
+    sync_st("snapshot overflow fallback");
+    *h_snap_ovf_ = 0u;
+    snap_dtype_ = SnapDtype::kBF16;
+    ++snap_ovf_fallbacks_;
+    std::fprintf(stderr,
+                 "strata-poly: --snap-dtype fp16 detected value > 65504 or non-finite in recurrent state snapshot; "
+                 "permanently switching to bf16 (zero reallocation)\n");
+#if defined(STRATA_GPU_METAL)
+    metal_invalidate_graphs();
+#else
+    ++rec_call_;   // also drop graphs captured during the triggering step()/window()
+    drop_recordings();
+#endif
+}
+
 int Engine::step_rows_alone() const { return std::min(rows_, kStageRows - 1); }
 
 void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* guesses) {
@@ -14039,17 +14265,27 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     std::vector<int32_t> rtok;
     std::vector<int64_t> at;
     std::vector<float*> rsnap;
+    std::vector<int> rsnap_slot;
+    std::vector<int> snap_idx((size_t) n, -1);
+    int next_snap_slot = 0;
     for (int i = 0; i < n; ++i) {
         use(seqs[i]);
         const int m = guesses && guesses[i] >= 0 ? 2 : 1;
         if (pos_ + m > opt_.max_context)
             throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
+        if (m == 2 && rec_n_ > 0 && step_snap_ && next_snap_slot >= step_snap_slots_)
+            throw std::logic_error("step: more speculating sequences than allocated rollback snapshot slots");
         cover(pos_ + m);
+        const int slot = (m == 2 && rec_n_ > 0 && step_snap_) ? next_snap_slot++ : -1;
+        snap_idx[(size_t) i] = slot;
         for (int j = 0; j < m; ++j) {
             rseq.push_back(seqs[i]);
             rtok.push_back(j ? guesses[i] : tokens[i]);
             at.push_back(pos_ + j);
-            rsnap.push_back(m == 2 && j == 0 && step_snap_ ? step_snap_ + (size_t) seqs[i] * rec_n_ : nullptr);
+            const bool take_snap = (j == 0 && slot >= 0);
+            rsnap.push_back(take_snap ? static_cast<float*>(snap_ptr(step_snap_, (size_t) slot * snap_stride_))
+                                      : nullptr);
+            rsnap_slot.push_back(take_snap ? slot : -1);
         }
     }
     const int R = (int) rseq.size();
@@ -14210,8 +14446,8 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         for (int i = 0; i < R; ++i) {
             pos_ = at[(size_t) i];
             wkey.push_back(rseq[(size_t) i]);
-            wkey.push_back(rsnap[(size_t) i] ? 1 : 0);
-            wkey.push_back(guesses ? 1 : 0);
+            wkey.push_back(rsnap_slot[(size_t) i]);
+            wkey.push_back(guesses ? (1 + (int) snap_dtype_) : 0);
             for (int il = lo_; il < hi_; ++il) wkey.push_back(head_key(il, 1));
         }
         pos_ = keep;
@@ -14569,7 +14805,10 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
                 pos_ = at[(size_t) i];
                 hkey.push_back(rseq[(size_t) i]);
                 hkey.push_back(head_key(il, 1));
-                if (guesses) hkey.push_back(rsnap[(size_t) i] ? 1 : 0);
+                if (guesses) {
+                    hkey.push_back(rsnap_slot[(size_t) i]);
+                    hkey.push_back((int) snap_dtype_);
+                }
             }
             pos_ = keep;
             rows_of_ = rows.data() + r0;
@@ -14678,7 +14917,10 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
                 pos_ = at[(size_t) i];
                 key.push_back(rseq[(size_t) i]);
                 key.push_back(head_key(il, 1));
-                if (guesses) key.push_back(rsnap[(size_t) i] ? 1 : 0);   // a recording that leaves the state
+                if (guesses) {
+                    key.push_back(rsnap_slot[(size_t) i]);   // a recording that leaves the state
+                    key.push_back((int) snap_dtype_);
+                }
             }
             pos_ = keep;
             rows_of_ = rows.data();
@@ -14846,6 +15088,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     if (guesses) {   // keep_step() settles the positions
         step_seqs_.assign(seqs, seqs + n);
         step_rows_.assign((size_t) n, 1);
+        step_snap_idx_ = std::move(snap_idx);
         step_tok_.assign((size_t) 2 * n, 0);
         for (int i = 0; i < n; ++i) {
             step_rows_[(size_t) i] = guesses[i] >= 0 ? 2 : 1;
@@ -14912,10 +15155,11 @@ void Engine::keep_step(const int* kept) {
         const int k = kept[i], m = step_rows_[i];
         hold(step_seqs_[i]);
         // a guess that was wrong: the state after the sequence's first row, which that row left
-        if (k < m && rec_n_ > 0)
-            ck(cudaMemcpyAsync(state_, step_snap_ + (size_t) step_seqs_[i] * rec_n_, rec_n_ * sizeof(float),
-                               cudaMemcpyDeviceToDevice, cs(st_)),
-               "keep_step");
+        if (k < m && rec_n_ > 0) {
+            const int slot = i < step_snap_idx_.size() ? step_snap_idx_[i] : -1;
+            if (slot < 0) throw std::logic_error("keep_step: missing rollback snapshot slot");
+            restore_snap(state_, snap_ptr(step_snap_, (size_t) slot * snap_stride_), rec_n_);
+        }
         if (k < m) on_keep_truncate(pos_ + k, k, m);
         on_after_keep(pos_ + k);
         // the output the next token pairs with
@@ -14926,6 +15170,8 @@ void Engine::keep_step(const int* kept) {
         stats_.tokens += k;
     }
     step_seqs_.clear();
+    step_snap_idx_.clear();
+    check_snap_overflow_and_fallback();
     hold(home);
 }
 
@@ -15560,12 +15806,12 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         // On one card a checkpoint's state goes to pinned memory in the stream, behind its call, and from there to
         // the checkpoint on aside_ while the card reads the next call.  As save_state() it held the card 8 ms a
         // checkpoint of Qwen3.6 (66 MB), most of it the copy into the checkpoint's fresh pageable memory.
-        const bool behind_states = !next_ && aside_ && ev_saved_ && h_state_bytes_ >= card_state_bytes();
+        const bool behind_states = !next_ && aside_ && ev_saved_ && h_state_bytes_ >= card_raw_state_bytes();
         uint8_t* stage = h_state_;
         uint8_t* stage_to = nullptr;
         const std::function<void()> state_copy = [&] {
             ck(cudaEventSynchronize((cudaEvent_t) ev_saved_), "read");
-            std::memcpy(stage_to, stage, card_state_bytes());
+            std::memcpy(stage_to, stage, card_raw_state_bytes());
         };
         struct Settle {   // the copy is done before the checkpoint is anyone's, however the read ends
             Aside* a;
@@ -15604,7 +15850,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 settle.on = true;
             } else if (call.mark >= 0 && marks[call.mark].state) {
                 behind.wait();
-                save_state(marks[call.mark].state);
+                save_raw_state(marks[call.mark].state);
             }
             if (turn && c + 1 < n_calls && !(*turn)(c + 1, n_calls)) {
                 behind.wait();
@@ -15804,7 +16050,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         next_->pass_at_ = pos0;
         std::vector<Mark> on(marks, marks + n_marks);   // the next card's part of each state is after this one's
         for (Mark& m : on)
-            if (m.state) m.state += card_state_bytes();
+            if (m.state) m.state += card_raw_state_bytes();
         if (!next_->read(tokens, n, on.data(), n_marks, asked)) return false;
     }
     if (n_co == 0 && n > 0) on_read_done(pos0, n);
@@ -16104,9 +16350,7 @@ void Engine::keep(int n) {
         // did, and the state with them.
         const unsigned left = snap_tokens(win_) & ((1u << n) - 1u);   // the right tokens that left their state
         const int from = (int) std::bit_width(left);                  // the tokens the state at hand is after
-        ck(cudaMemcpyAsync(state_, snap_ + size_t(std::popcount(left) - 1) * rec_n_, rec_n_ * sizeof(float),
-                           cudaMemcpyDeviceToDevice, cs(st_)),
-           "keep");
+        restore_snap(state_, snap_ptr(snap_, size_t(std::popcount(left) - 1) * snap_stride_), rec_n_);
         on_keep_truncate(pos_ + from, n, win_);
         if (from < n) {
             pos_ += from;
@@ -16122,6 +16366,7 @@ void Engine::keep(int n) {
             pos_ -= from;
         }
     }
+    check_snap_overflow_and_fallback();
     if (draft_) draft_rows(win_tok_, ahead_pos_ == pos_ && win_tok_[0] == ahead_tok_ ? 1 : 0, n);
     on_keep(pos_, n);
     on_after_keep(pos_ + n);

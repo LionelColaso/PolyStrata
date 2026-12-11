@@ -14,6 +14,7 @@
 // memory, and the next one goes on from them.
 #pragma once
 
+#include "checkpoint_dtype.hpp"
 #include "cpu_experts.hpp"
 #include "host_res_alloc.hpp"
 #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
@@ -67,6 +68,9 @@ struct KvFull : std::runtime_error {
 /// 2's: E4M3 codes and a float scale a head and row.  nvfp4 is Qwen4's native unrotated NVFP4-G16 (E2M1 4-bit values
 /// + per-16 UE4M3 scales, 576 B/cell, SM80+ CUDA).
 enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4, kFp8 = 5, kNvfp4 = 6 };
+
+/// Recurrent rollback snapshot precision (opt-in via --snap-dtype).
+enum class SnapDtype : uint8_t { kF32 = 0, kFP16 = 1, kBF16 = 2 };
 
 inline const char* kv_fmt_name(KvFmt fmt) noexcept {
     switch (fmt) {
@@ -176,6 +180,8 @@ struct Options {
 #endif
     int window = 0;               ///< the most tokens window() takes: the known one and guesses after it; 1: none;
                                   ///< 0: 8, or 4 where every guess keeps a copy of the recurrent state
+    int partial_window = 0;       ///< --partial-window: 0 (off) or 2..8, the window a partial-cache Metal start takes
+                                  ///< in place of metal_auto_window()'s 2 (wide_cap.hpp); explicit --window wins
     bool draft = true;            ///< run the block that guesses ahead, when there is one and window is above 1
     int draft_vocab = -1;         ///< the guesses come from the vocabulary's first this many tokens; 0: all of it;
                                   ///< -1: as many as the architecture's vocabulary has in order of use (guess_vocab())
@@ -239,6 +245,8 @@ struct Options {
     int batch = 0;                ///< sequences beside the first, each with a state and caches of its own (bind(),
                                   ///< step()); 0: one sequence
     bool batch_mtp = false;       ///< step() takes a guess beside each sequence's token (steps_guesses())
+    SnapDtype snap_dtype = SnapDtype::kF32;   ///< rollback snapshot dtype (--snap-dtype f32|fp16|bf16)
+    CheckpointDtype checkpoint_dtype = CheckpointDtype::kF32;   ///< host checkpoint state dtype (--checkpoint-dtype f32|bf16; lossy 7-bit mantissa)
     bool all_logits = false;      ///< size wlogits_ / Mmq::work for sliced eval_all_logits()
 };
 
@@ -501,6 +509,8 @@ public:
     /// the guesses can be checked, and keep(n) makes the first n tokens part of the sequence and forgets the rest.
     /// What a kept token computed is what eval() would have computed for it.
     int max_window() const { return opt_.window; }
+    /// --partial-window widened this start's window (wide_cap.hpp): the draft block's guesses then go through WideCap.
+    bool partial_window_on() const { return partial_window_on_; }
     void window(const int32_t* tokens, int t);
     const float* logits_of(int i) const { return next_ ? next_->logits_of(i) : h_wlogits_ + (size_t) i * n_vocab_; }
     /// The next step() leaves its rows' most likely tokens (picked()) on the host in place of their scores, which
@@ -556,7 +566,12 @@ public:
     // A sequence's state, to leave the sequence and come back to it.  The recurrent layers have a state that
     // every token changes.  Each token also leaves a row in the attention caches, which stays as it was written.
     // On several cards: the first card's part, then the next one's.
+    CheckpointDtype checkpoint_dtype() const { return opt_.checkpoint_dtype; }
+    bool checkpoint_bf16() const { return opt_.checkpoint_dtype == CheckpointDtype::kBF16; }
     size_t state_bytes() const { return card_state_bytes() + (next_ ? next_->state_bytes() : 0); }
+    /// Raw GPU-staged checkpoint state size (FP32 recurrent state + verbatim extra_bytes()), summed across cards.
+    /// Equals state_bytes() under default kF32; read() / read_groups() always write raw_state_bytes() into marks.
+    size_t raw_state_bytes() const { return card_raw_state_bytes() + (next_ ? next_->raw_state_bytes() : 0); }
     size_t row_bytes() const { return card_row_bytes() + (next_ ? next_->row_bytes() : 0); }
     virtual std::string row_format_tag() const { return next_ ? next_->row_format_tag() : std::string{}; }
     /// The bytes of the mapped files that the cards' expert caches hold, on every card.
@@ -564,6 +579,12 @@ public:
     size_t covering(int pct) const;
     /// The recurrent state at pos(), state_bytes() long.
     void save_state(uint8_t* dst);
+    /// Compact raw_state_bytes() (written by read()/read_groups()) into each card's idle h_state_ scratch,
+    /// allowing Conversations::read() to release the raw blob before allocating the smaller state_bytes() blob.
+    /// Must only be called when no read() / behind_states copy is active (in_read_ == false, Settle completed).
+    void pack_state_stage(const uint8_t* raw);
+    /// Copy the compacted state_bytes() staged by pack_state_stage() into dst.
+    void pack_state_take(uint8_t* dst) const;
     /// Back to position `pos` with the recurrent state it had there.  The rows before pos must be the sequence's.
     void load_state(const uint8_t* src, int64_t pos);
     /// The rows of positions [first, first + n), n * row_bytes() long: layer after layer, a layer's rows together.
@@ -641,6 +662,9 @@ public:
     void set_host_min_free_bytes(uint64_t bytes);
     void note_host_ram_ok();
     size_t shrink_host_ram(size_t target_bytes = SIZE_MAX);
+    static int metal_auto_window(int default_window, bool has_recurrent, bool partial_cache, bool auto_enabled) {
+        return (auto_enabled && has_recurrent && partial_cache && default_window > 2) ? 2 : default_window;
+    }
 
     /// Options::batch + 1 sequences, each with its own position, recurrent state, attention rows and pictures.  One
     /// is bound at a time, and every call above but step() is the bound one's.  bind(s) leaves the bound one as it
@@ -711,6 +735,8 @@ protected:
     virtual int draft_h_floats() const { return n_embd_; }
     /// True when the draft block reads the raw trunk residual r_ (before output_rows) instead of output_rows().
     virtual bool draft_h_from_residual() const { return false; }
+    /// True when the architecture supports 16-bit (FP16/BF16) rollback snapshots via --snap-dtype.
+    virtual bool supports_snap16() const { return false; }
     /// One guess (draft()): the token through what guesses ahead, its scores into logits_.  hn_'s first row is the
     /// model's output for the token before pos(); the second is this step's to leave and the next step's to read.
     /// The engine's own runs the draft block.
@@ -1003,9 +1029,19 @@ protected:
     // ---- what it builds on ----
     /// Whether layer il is this engine's: one of [lo_, hi_), or the draft block on the card that ends the model.
     bool runs(int il) const { return il >= lo_ && (il < hi_ || hi_ == n_layer_); }
-    size_t card_state_bytes() const { return state_n_ * sizeof(float) + extra_bytes(); }
+    size_t card_raw_state_bytes() const { return state_n_ * sizeof(float) + extra_bytes(); }
+    size_t card_state_data_bytes() const {
+        return state_n_ * (checkpoint_bf16() ? sizeof(uint16_t) : sizeof(float));
+    }
+    size_t card_state_bytes() const { return card_state_data_bytes() + extra_bytes(); }
     /// Every expert of this engine's layers is in its cache.
     bool all_cached() const { return cached_ == n_moe_ * n_expert_; }
+    size_t snap_elem_bytes() const { return snap_dtype_ == SnapDtype::kF32 ? sizeof(float) : sizeof(uint16_t); }
+    void* snap_ptr(void* base, size_t elem_off) const {
+        return base ? static_cast<uint8_t*>(base) + elem_off * snap_elem_bytes() : nullptr;
+    }
+    void restore_snap(float* dst, const void* src, size_t n);
+    void check_snap_overflow_and_fallback();
     /// The rows a call of n tokens leaves in r_, to h (pinned) for the next card's engine, which goes on from them.
     void hand_on(int64_t pos, int n, float* h);
     float* pass_rows(int n);
@@ -1327,6 +1363,7 @@ protected:
         uint64_t low_swap_bytes,
         const char** reason_out = nullptr) noexcept;
     virtual MetalVmStats metal_vm_stats() const;
+    bool metal_predict_partial_cache() const;
     virtual std::optional<uint64_t> metal_host_available() const;
     virtual std::optional<uint64_t> metal_small_ram_host_avail() const;
     virtual uint64_t metal_host_total_bytes() const;
@@ -1673,12 +1710,20 @@ protected:
     int32_t win_tok_[8] = {};           ///< the window's tokens, for keep()
     int64_t ahead_pos_ = -1;            ///< draft() has left the block's row of this position as its token leaves it,
     int32_t ahead_tok_ = 0;             ///< which is this one
-    float* snap_ = nullptr;      ///< window(): the recurrent state after tokens of it (snap_tokens()), rec_n_ apart
+    float* snap_ = nullptr;      ///< window(): the recurrent state after tokens of it (snap_tokens()), snap_stride_ apart
     int snap_places_ = 0;        ///< how many states it holds
     float* snap_at_ = nullptr;   ///< where the call under way leaves the first of its states
     unsigned snap_bits_ = 0;     ///< the tokens of the call under way that leave their state, a bit a token
     bool windowed_ = false;      ///< the call under way is a window's
-    // step() with guesses: a place for every sequence's state after its first row, and what keep_step() settles
+    SnapDtype snap_dtype_ = SnapDtype::kF32;   ///< active rollback snapshot format (may auto-fallback FP16 -> BF16)
+    size_t snap_stride_ = 0;     ///< elements per snapshot slot (equals rec_n_ for F32, 16-aligned for FP16/BF16)
+    size_t snap_alloc_bytes_ = 0;///< total unified snapshot buffer bytes allocated in alloc()
+    bool partial_window_on_ = false;  ///< --partial-window took this start's window above metal_auto_window()'s
+    int step_snap_slots_ = 0;    ///< max concurrent speculating sequences supported by step_snap_
+    uint32_t* d_snap_ovf_ = nullptr;  ///< device pointer for FP16 snapshot overflow / non-finite flag
+    uint32_t* h_snap_ovf_ = nullptr;  ///< host-visible zero-copy view of d_snap_ovf_
+    uint64_t snap_ovf_fallbacks_ = 0; ///< count of FP16 -> BF16 snapshot overflow fallbacks
+    // step() with guesses: shared rollback buffer (aliased with snap_ when both are present)
     float* step_snap_ = nullptr;
     float* step_h_ = nullptr;           ///< draft_many() and keep_step(): the rows' model outputs, gathered
     Likeliest* h_guesses_ = nullptr;    ///< draft_many()'s guesses, pinned
@@ -1686,7 +1731,7 @@ protected:
     bool step_picks_ = false, picks_ = false;            ///< asked for the next step(); what the last one left
     bool eval_picks_ = false;                            ///< asked for the next eval()
     virtual void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out);
-    std::vector<int> step_seqs_, step_rows_;   ///< the sequences of the step, and how many rows each had
+    std::vector<int> step_seqs_, step_rows_, step_snap_idx_;   ///< the sequences of the step, row counts, and snap slots
     std::vector<int32_t> step_tok_;            ///< each sequence's token and guess, two places a sequence
     int win_ = 0;                ///< the tokens of the window that keep() has not settled yet
     // A window with experts on the CPU goes through the layers whole, or in two halves one behind the other
@@ -1720,6 +1765,9 @@ protected:
         }
     }
     uint64_t host_min_free_bytes_ = uint64_t(2560) << 20;   ///< target free host RAM headroom for F2 shrink / mark_buffers
+    void copy_parallel(const uint8_t* from, uint8_t* to, size_t bytes) const;
+    void pack_card_state(const uint8_t* raw, uint8_t* dst) const;
+    void save_raw_state(uint8_t* dst);
     void state_out(const uint8_t* from, uint8_t* to);
     std::vector<uint8_t*> stage_marks(const Mark* marks, int n_marks);
     void mark_buffers();

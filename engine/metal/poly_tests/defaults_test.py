@@ -232,12 +232,14 @@ def _pack_tensor_data(name: str, shape: tuple[int, ...], gtype: int, norm: bool 
     raise ValueError(f'unsupported synthetic type {gtype}')
 
 
-def write_tiny_qwen4exp(path: Path, tied_head: bool = False) -> None:
-    """Write a minimal valid 2-layer (1 GDN + 1 Attention) synthetic qwen4exp GGUF."""
+def write_tiny_qwen4exp(path: Path, tied_head: bool = False, with_draft: bool = False) -> None:
+    """Write a minimal valid 2-layer (1 GDN + 1 Attention) synthetic qwen4exp GGUF, optionally with a draft block."""
     arch = 'qwen4exp'
+    n_blocks = 3 if with_draft else 2
+    rec_list = [1, 0, 0] if with_draft else [1, 0]
     kvs = [
         ('general.architecture', 8, arch),
-        (f'{arch}.block_count', 4, 2),
+        (f'{arch}.block_count', 4, n_blocks),
         (f'{arch}.embedding_length', 4, 256),
         (f'{arch}.vocab_size', 4, 256),
         (f'{arch}.attention.layer_norm_rms_epsilon', 6, 1e-5),
@@ -257,8 +259,10 @@ def write_tiny_qwen4exp(path: Path, tied_head: bool = False) -> None:
         (f'{arch}.ssm.inner_size', 4, 256),
         (f'{arch}.ssm.conv_kernel', 4, 4),
         (f'{arch}.rope.freq_base', 6, 10000.0),
-        (f'{arch}.attention.recurrent_layers', 9, (4, [1, 0])),
+        (f'{arch}.attention.recurrent_layers', 9, (4, rec_list)),
     ]
+    if with_draft:
+        kvs.append((f'{arch}.nextn_predict_layers', 4, 1))
 
     # (name, shape, ggml_type, is_norm)
     # Deliberately mixes Q8_0 (8), BF16 (30), F32 (0), and Q4_0 (2) on dense matrices:
@@ -272,7 +276,7 @@ def write_tiny_qwen4exp(path: Path, tied_head: bool = False) -> None:
     if not tied_head:
         specs.append(('output.weight', (256, 256), 8, False))
 
-    for il in (0, 1):
+    for il in range(n_blocks):
         p = f'blk.{il}.'
         specs += [
             (p + 'hc_attn_norm.weight', (1024,), 0, True),
@@ -300,6 +304,15 @@ def write_tiny_qwen4exp(path: Path, tied_head: bool = False) -> None:
                 (p + 'attn_q_norm.weight', (64,), 0, True),
                 (p + 'attn_k_norm.weight', (64,), 0, True),
                 (p + 'attn_output.weight', (256, 256), 8, False),
+            ]
+        if with_draft and il == 2:
+            specs += [
+                (p + 'nextn.eh_proj.weight', (512, 256), 8, False),
+                (p + 'nextn.enorm.weight', (256,), 0, True),
+                (p + 'nextn.hnorm.weight', (1024,), 0, True),
+                (p + 'nextn.hc_head_norm.weight', (1024,), 0, True),
+                (p + 'nextn.hc_head_down.weight', (1024, 256), 8, False),
+                (p + 'nextn.hc_head_up.weight', (256, 1024), 8, False),
             ]
         specs += [
             (p + 'ffn_gate_inp.weight', (256, 4), 0, False),
@@ -410,4 +423,106 @@ with tempfile.TemporaryDirectory() as tmp:
     _, cb_err = run(q4_path, '--cache-bias', '0.05', env=cb_env)
     assert 'cache bias 0.05' in cb_err, cb_err
 
-print('Metal defaults: effective settings, explicit equivalence, STRATA_METAL_WHOLE_CHUNK, opt-outs, qwen4exp dense-requant and cache-bias')
+    # --snap-dtype CLI/env validation and default-path equivalence
+    run(q4_path, '--snap-dtype', 'int8', error='expected f32, fp16, or bf16')
+    run(q4_path, env=dict(os.environ, STRATA_SNAP_DTYPE='int4'), error='STRATA_SNAP_DTYPE=int4')
+    q4_exp_def, _ = run(q4_path, '--snap-dtype', 'f32')
+    assert q4_def == q4_exp_def, (q4_def, q4_exp_def)
+
+    # End-to-end synthetic qwen4exp WITH draft block: --snap-dtype, partial-cache auto --window 2, and --partial-window
+    q4_mtp_path = Path(tmp) / 'tiny-qwen4exp-mtp.gguf'
+    write_tiny_qwen4exp(q4_mtp_path, tied_head=False, with_draft=True)
+    nobell_env = dict(os.environ, STRATA_GPU_EXPERTS='6', STRATA_METAL_BELL='0')
+    solo_base = [exe, '--model', str(q4_mtp_path), '--tokens', '1,2,3,4,5,6,7,8',
+                 '--max-new', '12', '--max-context', '128', '--prompt-batch', '32',
+                 '--threads', '2', '--window', '4']
+    for sdt in ('f32', 'fp16', 'bf16'):
+        res_w = subprocess.run(solo_base + ['--snap-dtype', sdt], capture_output=True, text=True,
+                               timeout=60, env=nobell_env)
+        assert res_w.returncode == 0, (sdt, res_w.returncode, res_w.stderr)
+
+    def run_win(*options, env=None, expect_rc=0):
+        res = subprocess.run(
+            [exe, '--model', str(q4_mtp_path), '--tokens', '1,2,3,4,5',
+             '--max-new', '4', '--max-context', '128', '--prompt-batch', '32',
+             '--threads', '2', *options],
+            capture_output=True, text=True, timeout=60, env=env,
+        )
+        assert res.returncode == expect_rc, (options, res.returncode, res.stderr)
+        return res.stdout, res.stderr
+
+    # 1) All-cached default: must NOT trigger auto --window 2
+    _, e_win_all = run_win()
+    assert 'auto --window 2' not in e_win_all, e_win_all
+
+    # 2) Forced partial-cache (STRATA_GPU_EXPERTS=2 out of 12): triggers auto --window 2
+    part2_env = dict(os.environ, STRATA_GPU_EXPERTS='2')
+    _, e_win_part = run_win(env=part2_env)
+    assert 'partial-cache Metal unified memory: auto --window 2' in e_win_part, e_win_part
+
+    # 3) STRATA_AUTO_WINDOW=0 / off / false disables auto --window 2; invalid value errors cleanly
+    for off_val in ('0', 'off', 'FALSE'):
+        _, e_win_off = run_win(env=dict(part2_env, STRATA_AUTO_WINDOW=off_val))
+        assert 'auto --window 2' not in e_win_off, (off_val, e_win_off)
+    _, e_win_bad = run_win(env=dict(part2_env, STRATA_AUTO_WINDOW='maybe'), expect_rc=1)
+    assert 'invalid STRATA_AUTO_WINDOW' in e_win_bad, e_win_bad
+
+    # 4) Explicit --window 4 overrides auto --window 2
+    _, e_win_exp = run_win('--window', '4', env=part2_env)
+    assert 'auto --window 2' not in e_win_exp, e_win_exp
+
+    # 4b) --partial-window N (opt-in, wide_cap.hpp): partial-cache Metal takes a window of N in place of the auto 2
+    auto2 = 'partial-cache Metal unified memory: auto --window 2 (override with --window N or STRATA_AUTO_WINDOW=0)'
+    assert auto2 in e_win_part and '--partial-window' not in e_win_part, e_win_part
+    _, e_pw2 = run_win('--partial-window', '2', env=part2_env)   # 2 is the auto window: no change
+    assert auto2 in e_pw2 and '--partial-window' not in e_pw2, e_pw2
+    for n in ('4', '8'):
+        _, e_pw = run_win('--partial-window', n, env=part2_env)
+        assert f'auto --window {n} (--partial-window;' in e_pw and 'auto --window 2' not in e_pw, (n, e_pw)
+        assert '--partial-window: 3 snapshots' in e_pw and 'MiB against --window 2' in e_pw, (n, e_pw)
+    _, e_pw_fp16 = run_win('--partial-window', '4', '--snap-dtype', 'fp16', env=part2_env)
+    assert '--partial-window: 3 snapshots' in e_pw_fp16 and 'halves them' not in e_pw_fp16, e_pw_fp16
+    for bad in ('1', '9', '-1'):
+        _, e_bad = run_win('--partial-window', bad, env=part2_env, expect_rc=1)
+        assert '--partial-window is 0 (off) or 2 to 8' in e_bad, (bad, e_bad)
+    # explicit --window and STRATA_AUTO_WINDOW=0 win; all-cached starts ignore it (no message, same tokens)
+    _, e_pw_exp = run_win('--window', '2', '--partial-window', '8', env=part2_env)
+    assert 'auto --window' not in e_pw_exp and '--partial-window' not in e_pw_exp, e_pw_exp
+    _, e_pw_off = run_win('--partial-window', '8', env=dict(part2_env, STRATA_AUTO_WINDOW='0'))
+    assert 'auto --window' not in e_pw_off and '--partial-window' not in e_pw_off, e_pw_off
+    o_all, _ = run_win()
+    o_pw_all, e_pw_all = run_win('--partial-window', '8')
+    assert o_pw_all == o_all and 'auto --window' not in e_pw_all and '--partial-window' not in e_pw_all, e_pw_all
+    # greedy answers: a guess is kept only when it is what the model picks, so the tokens are those of --window 2,
+    # with the block's guesses (STRATA_GPU_EXPERTS=2) and with a prompt that repeats (lookup windows up to 8)
+    rep = ','.join(['5,9,3,7,11,2'] * 6)
+    def run_rep(*options, env=part2_env):
+        res = subprocess.run(
+            [exe, '--model', str(q4_mtp_path), '--tokens', rep, '--max-new', '24', '--max-context', '256',
+             '--prompt-batch', '32', '--threads', '2', *options],
+            capture_output=True, text=True, timeout=60, env=env,
+        )
+        assert res.returncode == 0, (options, res.returncode, res.stderr)
+        return res.stdout, res.stderr
+    o_w2, _ = run_rep('--window', '2')
+    for n in ('4', '8'):
+        o_pw, e_pw = run_rep('--partial-window', n)
+        assert o_pw == o_w2, (n, o_pw, o_w2, e_pw)
+        o_pw_nl, _ = run_rep('--partial-window', n, '--lookup', '0')
+        assert o_pw_nl == o_w2, (n, o_pw_nl, o_w2)
+    # TTRACE decode_window carries the cap only when --partial-window is on
+    o_tr, _ = run_rep('--partial-window', '4', '--trace-events')
+    assert '"wide_cap":' in o_tr and '"wide_backoffs":' in o_tr, o_tr
+    o_tr_def, _ = run_rep('--trace-events')
+    assert 'decode_window' in o_tr_def and '"wide_cap"' not in o_tr_def, o_tr_def
+    # --serve shares one Session across requests; verify 2 consecutive GEN requests under --partial-window 4
+    res_srv = subprocess.run(
+        [exe, '--model', str(q4_mtp_path), '--max-context', '256', '--prompt-batch', '32',
+         '--threads', '2', '--serve', '--partial-window', '4', '--trace-events'],
+        input=f'GEN 16 {rep}\nGEN 16 1,2,3,4,5,6\nQUIT\n',
+        capture_output=True, text=True, timeout=60, env=part2_env,
+    )
+    assert res_srv.returncode == 0, (res_srv.returncode, res_srv.stdout, res_srv.stderr)
+    assert res_srv.stdout.count('DONE ') == 2 and '"wide_cap":' in res_srv.stdout, (res_srv.stdout, res_srv.stderr)
+
+print('Metal defaults: effective settings, explicit equivalence, STRATA_METAL_WHOLE_CHUNK, opt-outs, qwen4exp dense-requant, cache-bias, snap-dtype, auto-window and partial-window')
