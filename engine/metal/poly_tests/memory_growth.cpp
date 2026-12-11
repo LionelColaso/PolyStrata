@@ -33,6 +33,7 @@ public:
     std::optional<uint64_t> small_host;
     uint64_t total_ram = uint64_t(64) << 30;
     std::optional<size_t> mock_metal_used;
+    Engine::MetalVmStats mock_vm_stats{};
     bool fail_rebind = false;
     bool mock_cache = false;
     bool supports_card_cache_bias = false;
@@ -60,12 +61,84 @@ public:
     size_t headroom() { return metal_host_headroom(); }
     size_t host_reserve() const { return metal_host_reserve(); }
     size_t small_cap() const { return metal_small_ram_cap(); }
+    using Engine::MetalVmStats;
     static std::optional<uint64_t> eval_small_ram_vm(std::optional<uint64_t> file_backed,
                                                      uint64_t total,
                                                      uint64_t wired,
-                                                     uint64_t reclaim) {
-        return metal_small_ram_avail_from_vm(file_backed, total, wired, reclaim);
+                                                     uint64_t reclaim,
+                                                     uint64_t comp = 0,
+                                                     uint64_t swap = 0) {
+        return metal_small_ram_avail_from_vm(file_backed, total, wired, reclaim, comp, swap);
     }
+    static size_t eval_small_ram_cap_for(uint64_t total, uint64_t swap, bool growing = true) {
+        return metal_small_ram_cap_for(total, swap, growing);
+    }
+    static bool eval_swap_is_growing(const MetalVmStats& vm, uint64_t prev_swap, uint64_t low_swap) {
+        return metal_swap_is_growing(vm, prev_swap, low_swap);
+    }
+    static bool eval_pool_reseed_allowed(bool backed_off, size_t avail, size_t min_free, uint64_t total_ram,
+                                         const MetalVmStats& vm, uint64_t prev_swap, uint64_t low_swap,
+                                         const char** reason_out = nullptr) {
+        return metal_pool_reseed_allowed(backed_off, avail, min_free, total_ram, vm, prev_swap, low_swap, reason_out);
+    }
+    static int eval_adaptive_swap_cap(int base_cap, std::optional<uint64_t> avail_bytes,
+                                      uint64_t min_free_bytes, int in_flight) {
+        return adaptive_swap_trade_cap(base_cap, avail_bytes, min_free_bytes, in_flight);
+    }
+    void set_reseed_fixture(size_t min_free, int64_t prows) {
+        host_min_free_bytes_ = min_free;
+        prompt_rows_ = prows;
+        n_expert_ = 4;
+        layers_.resize(1);
+        layers_[0].moe = true;
+        layers_[0].slot.assign(4, nullptr);
+        prompt_use_.assign(4, 10.f);
+        pool_uncached_ = true;
+        rekeep_backed_off_ = false;
+    }
+    void setup_bounded_reseed_pool(size_t min_free, size_t n_slots, size_t slot_bytes) {
+        set_reseed_fixture(min_free, 4096);
+        n_expert_ = (int) n_slots;
+        layers_[0].slot.assign(n_slots, nullptr);
+        layers_[0].gu_bytes = slot_bytes / 3;
+        layers_[0].u_bytes = slot_bytes / 3;
+        layers_[0].d_bytes = slot_bytes - 2 * (slot_bytes / 3);
+        layers_[0].gu_stride = layers_[0].gu_bytes;
+        layers_[0].u_stride = layers_[0].u_bytes;
+        dummy_exp_backing.assign(n_slots * slot_bytes, 0x5A);
+        layers_[0].exp_gate = dummy_exp_backing.data();
+        layers_[0].exp_up = dummy_exp_backing.data();
+        layers_[0].exp_down = dummy_exp_backing.data();
+        prompt_use_.assign(n_slots, 0.f);
+        for (size_t e = 0; e < n_slots; ++e) prompt_use_[e] = float(100 - e);
+        pool_sizes_.clear();
+        pool_sizes_.push_back({slot_bytes, 0, 0, n_slots, 0, 0, n_slots});
+        pool_size_of_.assign(layers_.size(), 0);
+        pool_bytes_ = n_slots * slot_bytes;
+        pool_ = std::make_unique<uint8_t[]>(pool_bytes_);
+        pool_of_.assign(layers_.size() * n_slots, -1);
+        pool_who_.assign(n_slots, -1);
+        pool_prot_.assign(n_slots, 0);
+        pool_pin_.assign(n_slots, 0);
+        pool_tick_.assign(n_slots, 0);
+        pool_ref_.assign(n_slots, 0);
+        pool_state_ = std::make_unique<std::atomic<uint8_t>[]>(n_slots);
+        for (size_t i = 0; i < n_slots; ++i) pool_state_[i].store(0, std::memory_order_relaxed);
+        if (!workers_) workers_ = std::make_shared<strata::poly::Workers>(1);
+    }
+    void set_swap_baseline(uint64_t prev_swap, uint64_t low_swap) {
+        metal_swap_prev_bytes_ = prev_swap;
+        metal_swap_low_bytes_ = low_swap;
+    }
+    uint64_t swap_prev() const { return metal_swap_prev_bytes_; }
+    uint64_t swap_low() const { return metal_swap_low_bytes_; }
+    bool rekeep_backed_off_flag() const { return rekeep_backed_off_; }
+    size_t last_reseed_fills() const { return last_pool_reseed_fills_; }
+    size_t last_reseed_bytes() const { return last_pool_reseed_bytes_; }
+    void call_rekeep() { rekeep(); }
+    void call_pool_reseed() { pool_reseed(); }
+    uint64_t reseed_skips() const { return pool_reseed_skips_; }
+    int64_t current_prompt_rows() const { return prompt_rows_; }
     void set_cache_bytes(size_t b) { metal_cache_bytes_ = b; }
     void policy_fixture() {
         mock_cache = true; opt_.gpu_experts = true; n_moe_ = 1; n_expert_ = 2;
@@ -199,6 +272,7 @@ public:
         cache_graph(exp_);
     }
 protected:
+    MetalVmStats metal_vm_stats() const override { return mock_vm_stats; }
     std::optional<uint64_t> metal_host_available() const override { return host; }
     std::optional<uint64_t> metal_small_ram_host_avail() const override { return small_host ? small_host : host; }
     uint64_t metal_host_total_bytes() const override { return total_ram; }
@@ -2945,6 +3019,94 @@ int main() {
                     "draft doorbell did not recover cleanly after bell_unwind()");
             require(vec_close(eng.read_logits(), logits_fb_ref, 1e-4f) && tok_after == tok_fb_ref,
                     "post-unwind draft doorbell output diverged from reference");
+        }
+        // Calm-swap 6.5 GiB ceiling, overflow-safe swap growth, rekeep/pool_reseed alignment,
+        // bounded pool_reseed fill budget, and opt-in --swap-adaptive trade throttling.
+        {
+            constexpr uint64_t kMiB = uint64_t(1) << 20;
+            constexpr uint64_t kGiB = uint64_t(1) << 30;
+            constexpr uint64_t total16 = 16 * kGiB;
+            constexpr uint64_t calm_ceil = (uint64_t(13) << 29);   // 6.5 GiB
+            const size_t cap16 = size_t((total16 / 100) * 48 + ((total16 % 100) * 48) / 100);
+
+            // 1. metal_small_ram_avail_from_vm: calm swap < 6.5 GiB allows reclaimable; >= 6.5 GiB or wired+comp > 65% falls back.
+            const auto v_calm = MemoryEngine::eval_small_ram_vm(800 * kMiB, total16, 2 * kGiB, 5 * kGiB, 2 * kGiB, calm_ceil - kMiB);
+            require(v_calm && *v_calm == 5 * kGiB, "calm swap < 6.5 GiB should use reclaimable host avail");
+            const auto v_ceil = MemoryEngine::eval_small_ram_vm(800 * kMiB, total16, 2 * kGiB, 5 * kGiB, 2 * kGiB, calm_ceil);
+            require(v_ceil && *v_ceil == 800 * kMiB, "swap >= 6.5 GiB must fall back to conservative file-backed avail");
+            const auto v_comp = MemoryEngine::eval_small_ram_vm(800 * kMiB, total16, 3 * kGiB, 5 * kGiB, 8 * kGiB, 0);
+            require(v_comp && *v_comp == 800 * kMiB, "wired + compressor > 65% must fall back to file-backed avail");
+
+            // 2. metal_small_ram_cap_for: calm static swap in [4, 6.5) GiB trims gently (<= 768 MiB); growing or >= 6.5 GiB trims aggressively.
+            require(MemoryEngine::eval_small_ram_cap_for(total16, 3 * kGiB, false) == cap16, "swap < 4 GiB should keep 48% cap");
+            require(MemoryEngine::eval_small_ram_cap_for(total16, 5 * kGiB, false) == cap16 - 512 * kMiB, "calm 5 GiB swap should trim 512 MiB");
+            require(MemoryEngine::eval_small_ram_cap_for(total16, calm_ceil - 1, false) == cap16 - 768 * kMiB, "calm 6.5 GiB - 1 swap should cap trim at 768 MiB");
+            require(MemoryEngine::eval_small_ram_cap_for(total16, calm_ceil, false) == cap16 - 2 * kGiB, "swap == 6.5 GiB must enforce aggressive -2 GiB trim");
+            require(MemoryEngine::eval_small_ram_cap_for(total16, 5 * kGiB, true) == cap16 - 2 * kGiB, "growing 5 GiB swap must enforce aggressive -2 GiB trim");
+
+            // 3. Overflow-safe metal_swap_is_growing().
+            const MemoryEngine::MetalVmStats vm_flat{2 * kGiB, 2 * kGiB, 5 * kGiB, 5 * kGiB, true};
+            require(!MemoryEngine::eval_swap_is_growing(vm_flat, 5 * kGiB, 5 * kGiB), "flat swap is not growing");
+            require(!MemoryEngine::eval_swap_is_growing(vm_flat, 5 * kGiB + 100 * kMiB, 5 * kGiB), "falling swap is not growing");
+            const MemoryEngine::MetalVmStats vm_jump{2 * kGiB, 2 * kGiB, 5 * kGiB, 5 * kGiB + 33 * kMiB, true};
+            require(MemoryEngine::eval_swap_is_growing(vm_jump, 5 * kGiB, 5 * kGiB), "jump > 32 MiB must report growing");
+            const MemoryEngine::MetalVmStats vm_creep{2 * kGiB, 2 * kGiB, 5 * kGiB, 5 * kGiB + 129 * kMiB, true};
+            require(MemoryEngine::eval_swap_is_growing(vm_creep, 5 * kGiB + 120 * kMiB, 5 * kGiB), "creep > 128 MiB above low must report growing");
+            const MemoryEngine::MetalVmStats vm_ovf{2 * kGiB, 2 * kGiB, 5 * kGiB, UINT64_MAX - 16, true};
+            require(!MemoryEngine::eval_swap_is_growing(vm_ovf, UINT64_MAX - 8, UINT64_MAX - 8), "overflow-safe swap growth check must not wrap");
+
+            // 4. metal_pool_reseed_allowed() + rekeep()/pool_reseed() alignment & bounded fill budget.
+            const char* reason = nullptr;
+            require(MemoryEngine::eval_pool_reseed_allowed(false, 2 * kGiB, 1280 * kMiB, total16, vm_flat, 5 * kGiB, 5 * kGiB, &reason) && !reason,
+                    "calm 5 GiB swap with healthy RAM must allow pool_reseed");
+            require(!MemoryEngine::eval_pool_reseed_allowed(true, 2 * kGiB, 1280 * kMiB, total16, vm_flat, 5 * kGiB, 5 * kGiB, &reason) &&
+                    std::strcmp(reason, "rekeep-shrunk") == 0, "rekeep-shrunk must deny pool_reseed");
+            require(!MemoryEngine::eval_pool_reseed_allowed(false, 900 * kMiB, 1280 * kMiB, total16, vm_flat, 5 * kGiB, 5 * kGiB, &reason) &&
+                    std::strcmp(reason, "low-ram") == 0, "low-ram must deny pool_reseed");
+            require(!MemoryEngine::eval_pool_reseed_allowed(false, 2 * kGiB, 1280 * kMiB, total16, vm_jump, 5 * kGiB, 5 * kGiB, &reason) &&
+                    std::strcmp(reason, "swap-growing") == 0, "swap-growing must deny pool_reseed");
+            const MemoryEngine::MetalVmStats vm_ceil{2 * kGiB, 2 * kGiB, 5 * kGiB, calm_ceil, true};
+            require(!MemoryEngine::eval_pool_reseed_allowed(false, 2 * kGiB, 1280 * kMiB, total16, vm_ceil, calm_ceil, calm_ceil, &reason) &&
+                    std::strcmp(reason, "swap>=6.5GiB") == 0, "swap >= 6.5 GiB must deny pool_reseed");
+
+            // rekeep() + pool_reseed() end-to-end: calm 5.5 GiB swap allowed; wired+comp > 65% denied; backoff propagates; baseline untouched.
+            MemoryEngine rs;
+            rs.total_ram = total16;
+            rs.set_reseed_fixture(1280 * kMiB, 4096);
+            rs.set_swap_baseline(5500 * kMiB, 5500 * kMiB);
+            rs.small_host = 4000 * kMiB;
+            rs.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, 5500 * kMiB, true};
+            rs.call_rekeep();
+            require(!rs.rekeep_backed_off_flag(), "rekeep() must allow calm 5.5 GiB swap");
+            require(rs.swap_prev() == 5500 * kMiB && rs.swap_low() == 5500 * kMiB, "rekeep() must not mutate swap baseline");
+
+            rs.set_reseed_fixture(1280 * kMiB, 4096);
+            rs.mock_vm_stats = {2500 * kMiB, 8500 * kMiB, 5 * kGiB, 0, true};
+            rs.call_rekeep();
+            require(rs.rekeep_backed_off_flag(), "rekeep() must back off when wired + comp > 65%");
+            rs.call_pool_reseed();
+            require(rs.reseed_skips() == 1 && rs.current_prompt_rows() == 0, "pool_reseed() must skip after rekeep() backoff");
+
+            // Bounded fill budget: 4 slots x 1 MiB, floor = 1280 MiB, small_host = 1282 MiB -> fills == 2 (2 MiB).
+            MemoryEngine bf;
+            bf.total_ram = total16;
+            bf.setup_bounded_reseed_pool(1280 * kMiB, 4, size_t(1) << 20);
+            bf.host = 850 * kMiB;
+            bf.small_host = 1282 * kMiB;
+            bf.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, 5500 * kMiB, true};
+            bf.call_pool_reseed();
+            require(bf.reseed_skips() == 0, "bounded calm-swap pool_reseed() must not skip");
+            require(bf.last_reseed_fills() == 2 && bf.last_reseed_bytes() == (size_t(2) << 20),
+                    "pool_reseed() must cap fill bytes so avail - fill_bytes >= host_min_free_bytes_");
+
+            // 5. adaptive_swap_trade_cap (--swap-adaptive): tiers, in_flight subtraction, overflow safety.
+            require(MemoryEngine::eval_adaptive_swap_cap(16, 800 * kMiB, 1024 * kMiB, 0) == 0, "below floor must halt swaps");
+            require(MemoryEngine::eval_adaptive_swap_cap(16, 1200 * kMiB, 1024 * kMiB, 0) == 2, "below soft_mid must cap at 2");
+            require(MemoryEngine::eval_adaptive_swap_cap(16, 1200 * kMiB, 1024 * kMiB, 1) == 1, "in_flight must subtract from cap");
+            require(MemoryEngine::eval_adaptive_swap_cap(16, 2000 * kMiB, 1024 * kMiB, 0) == 6, "below soft_hi must cap at 6");
+            require(MemoryEngine::eval_adaptive_swap_cap(16, 4096 * kMiB, 1024 * kMiB, 0) == 16, "above soft_hi keeps base_cap");
+            require(MemoryEngine::eval_adaptive_swap_cap(16, std::nullopt, 1024 * kMiB, 0) == 8, "unknown avail caps at 8");
+            require(MemoryEngine::eval_adaptive_swap_cap(16, 4096 * kMiB, UINT64_MAX - 10, 0) == 0, "overflow-safe min_free must not wrap");
         }
         std::puts("Metal KV growth, rollback, graphs, sequences and memory reserve: OK");
     } catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
