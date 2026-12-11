@@ -1864,12 +1864,15 @@ void conv_disk_spill_and_restore_cases() {
             return from;
         };
 
+        const auto room_path = [&](const std::vector<int32_t>& ids) {
+            return d / strata::poly::conv_filename(strata::poly::conv_file_key<TestHasher>(kBinds, ids.data(), 1499));
+        };
         std::vector<int32_t> s1 = text(501, 1500), s2 = text(502, 1500), s3 = text(503, 1500), s4 = text(504, 1500);
         load_room(s1);
         load_room(s2);   // admit=false -> direct sync spill of s1!
-        std::this_thread::sleep_for(std::chrono::milliseconds(15));
         load_room(s3);   // direct sync spill of s2!
-        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        const fs::path s2_path = room_path(s2);
+        fs::last_write_time(room_path(s1), fs::last_write_time(s2_path) - std::chrono::hours(1));
         load_room(s4);   // direct sync spill of s3 -> quota (110 KiB) MUST prune oldest (s1)!
         check(kept.parked() == 0 && kept.disk_conv_count() == 2,
               "direct sync fallback + LRU quota kept 2 newest rooms and pruned oldest from disk_convs_");
@@ -1878,10 +1881,15 @@ void conv_disk_spill_and_restore_cases() {
         check(kept.max_reach(s2 + text(505, 5)) == 1499, "room s2 still indexed on disk");
         check(kept.max_reach(s3 + text(505, 5)) == 1499, "room s3 still indexed on disk");
 
-        // Corrupt s2 on disk (flip 1 byte near end) -> Pass 1 must detect bad checksum, unlink s2,
-        // leave current room s4 + Engine 100% UNTOUCHED, and fall back cleanly!
-        const uint64_t s2_key = strata::poly::conv_file_key<TestHasher>(kBinds, s2.data(), 1499);
-        const fs::path s2_path = d / strata::poly::conv_filename(s2_key);
+        // Switching to a short prefix of s2 spills s4. Give all three files room so a timestamp tie
+        // cannot evict s2 before Pass 1 gets to verify it.
+        const fs::path s3_path = room_path(s3);
+        fs::last_write_time(s2_path, fs::last_write_time(s3_path));
+        w->configure(160ULL << 10, 1ULL << 20);
+        std::vector<int32_t> s2_short(s2.begin(), s2.begin() + 800);
+        load_room(s2_short);
+
+        // Corrupt s2 on disk. Pass 1 must detect the bad checksum and fall back to the current prefix.
         check(fs::exists(s2_path), "s2 file exists before corruption");
         {
             std::fstream rw(s2_path, std::ios::binary | std::ios::in | std::ios::out);
@@ -1891,32 +1899,35 @@ void conv_disk_spill_and_restore_cases() {
             b ^= 0x55;
             rw.seekp(-16, std::ios::end);
             rw.write(&b, 1);
+            rw.close();
+            check(rw.good(), "s2 corruption was written");
         }
-        // Load a shorter prefix of s2 (first 800 tokens) into cur_ (keep s4 out of spill by raising park_min? No,
-        // s4 spills and prunes oldest, leaving s4 + s2 on disk; keep s4 alive as verified file for protect & Pass-2!).
-        std::vector<int32_t> s2_short(s2.begin(), s2.begin() + 800);
-        load_room(s2_short);
         const int64_t r_corrupt = kept.resume(s2 + text(506, 5));
         check(r_corrupt == 800 && eng.at == 800 && !fs::exists(s2_path),
               "Pass-1 corruption unlinked corrupt own file, left Engine/cur_ untouched, and fell back to cur_");
 
         // Verify ScopedRestoreProtect prevents prune_dir_to_budget from deleting active restore file (s4).
-        const uint64_t s4_key = strata::poly::conv_file_key<TestHasher>(kBinds, s4.data(), 1499);
-        const fs::path s4_path = d / strata::poly::conv_filename(s4_key);
+        const fs::path s4_path = room_path(s4);
         check(fs::exists(s4_path), "s4 exists before protect_restore check");
         {
-            auto rprot = w->protect_restore(s4_path);
-            auto pr = w->prune_dir_to_budget(d, kBinds, 0, 0, {});
-            check(pr.empty() && fs::exists(s4_path), "ScopedRestoreProtect blocks LRU prune of active restore file");
+            auto rprot = w->protect_restore(d / "." / s4_path.filename());
+            const auto pruned = w->prune_dir_to_budget(d, kBinds, 0, 0, {});
+            check(fs::exists(s4_path), "ScopedRestoreProtect blocks LRU prune of active restore file");
+            check(pruned == std::vector<std::string>{s3_path.filename().string()} && !fs::exists(s3_path) &&
+                      fs::exists(foreign_file),
+                  "LRU prune removes only the unprotected own file");
         }
 
-        // Test P1-6: Pass-2 failure mid-segment (injected throw in load_rows) resets Engine & cur_ cleanly -> returns 0!
+        // An injected failure in Pass 2 resets both the engine and the current slot.
         fail_load_rows_second = true;
         eng.seg_calls = 0;
         const int64_t r_p2 = kept.resume(s4 + text(507, 5));
         fail_load_rows_second = false;
-        check(r_p2 == 0 && kept.seq().empty() && eng.at == 0,
+        check(eng.seg_calls == 1 && r_p2 == 0 && kept.seq().empty() && eng.at == 0,
               "P1-6: Pass-2 failure resets Engine & cur_ cleanly and returns 0 (never half-loaded!)");
+        const auto pruned = w->prune_dir_to_budget(d, kBinds, 0, 0, {});
+        check(pruned == std::vector<std::string>{s4_path.filename().string()} && !fs::exists(s4_path),
+              "LRU prune removes the restore file after its guard is released");
 
         // Test disk-full refusal: set impossible free floor -> write skipped cleanly, no .part left behind.
         w->configure(16ULL << 20, std::numeric_limits<uint64_t>::max() / 2);
